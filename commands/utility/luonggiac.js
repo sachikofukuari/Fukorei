@@ -1,6 +1,7 @@
 const { SlashCommandBuilder, EmbedBuilder } = require('discord.js');
 const { pagination } = require('../../utils/pagination');
 const { isEphemeral } = require('../../utils/settingsManager');
+const { createShareRow } = require('../../utils/sendHelper');
 
 module.exports = {
     name: 'luonggiac',
@@ -47,19 +48,21 @@ module.exports = {
             targetPage = parseInt(args[0], 10);
         }
 
+        const components = (isInteraction && ephemeral) ? [createShareRow()] : [];
+
         if (targetPage === 1) {
             return isInteraction
-                ? messageOrInteraction.reply({ embeds: [lg1], ephemeral })
+                ? messageOrInteraction.reply({ embeds: [lg1], components, ephemeral })
                 : messageOrInteraction.reply({ embeds: [lg1] });
         }
         if (targetPage === 2) {
             return isInteraction
-                ? messageOrInteraction.reply({ embeds: [lg2], ephemeral })
+                ? messageOrInteraction.reply({ embeds: [lg2], components, ephemeral })
                 : messageOrInteraction.reply({ embeds: [lg2] });
         }
         if (targetPage === 3) {
             return isInteraction
-                ? messageOrInteraction.reply({ embeds: [lg3], ephemeral })
+                ? messageOrInteraction.reply({ embeds: [lg3], components, ephemeral })
                 : messageOrInteraction.reply({ embeds: [lg3] });
         }
 
