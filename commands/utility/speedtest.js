@@ -15,12 +15,21 @@ const { createShareRow } = require('../../utils/sendHelper');
 
 const SPEEDTEST_BIN = path.resolve(__dirname, '../../bin/speedtest');
 
+// In-memory cache for nearby servers to avoid running blocking execSync repeatedly
+let cachedServers = null;
+let lastCacheTime = 0;
+
 /**
- * Fetch top nearby speedtest servers in Vietnam for the dropdown
+ * Fetch top nearby speedtest servers in Vietnam for the dropdown (cached in RAM)
  */
 function getNearbyServers() {
+    const now = Date.now();
+    if (cachedServers && cachedServers.length > 0 && (now - lastCacheTime < 6 * 3600 * 1000)) {
+        return cachedServers;
+    }
+
     try {
-        const raw = execSync(`"${SPEEDTEST_BIN}" -L`, { encoding: 'utf8', timeout: 8000 });
+        const raw = execSync(`"${SPEEDTEST_BIN}" -L`, { encoding: 'utf8', timeout: 5000 });
         const lines = raw.split('\n');
         const servers = [];
         for (const line of lines) {
@@ -34,12 +43,21 @@ function getNearbyServers() {
                 if (servers.length >= 10) break;
             }
         }
+        if (servers.length > 0) {
+            cachedServers = servers;
+            lastCacheTime = now;
+        }
         return servers;
     } catch (e) {
         console.error('Error listing speedtest servers:', e);
-        return [];
+        return cachedServers || [];
     }
 }
+
+// Pre-warm server cache on module load
+try {
+    getNearbyServers();
+} catch {}
 
 /**
  * Creates the server selection dropdown row
@@ -88,7 +106,8 @@ function createStartButtonRow(disabled = false) {
 }
 
 /**
- * Runs official Ookla speedtest with streaming JSON progress
+ * Runs official Ookla speedtest with streaming JSON progress.
+ * Throttles live UI updates to prevent hitting Discord rate limits (which previously caused huge delays).
  */
 function runStreamSpeedtest(serverId = null, onProgress = () => {}) {
     return new Promise((resolve) => {
@@ -106,6 +125,17 @@ function runStreamSpeedtest(serverId = null, onProgress = () => {}) {
         let shareUrl = null;
         let lastResult = null;
 
+        let lastNotificationTime = 0;
+        const THROTTLE_MS = 2800; // Update Discord at most once every ~2.8s
+
+        const notify = (data, force = false) => {
+            const now = Date.now();
+            if (force || (now - lastNotificationTime >= THROTTLE_MS)) {
+                lastNotificationTime = now;
+                onProgress(data);
+            }
+        };
+
         let buffer = '';
         child.stdout.on('data', (chunk) => {
             buffer += chunk.toString();
@@ -122,17 +152,21 @@ function runStreamSpeedtest(serverId = null, onProgress = () => {}) {
                     if (evt.type === 'ping' && evt.ping) {
                         ping = `${evt.ping.latency.toFixed(1)} ms`;
                         if (evt.server) server = `${evt.server.name} (${evt.server.location})`;
-                        onProgress({ stage: 'ping_done', server, ping, download, upload });
+                        if (evt.ping.progress === 1) {
+                            notify({ stage: 'ping_done', server, ping, download, upload }, true);
+                        }
                     }
                     if (evt.type === 'download' && evt.download) {
                         const mbps = (evt.download.bandwidth * 8 / 1000000).toFixed(2);
                         download = `${mbps} Mbps`;
-                        onProgress({ stage: 'dl_done', server, ping, download, upload });
+                        const pct = Math.round((evt.download.progress || 0) * 100);
+                        notify({ stage: 'dl_progress', server, ping, download, upload, pct });
                     }
                     if (evt.type === 'upload' && evt.upload) {
                         const mbps = (evt.upload.bandwidth * 8 / 1000000).toFixed(2);
                         upload = `${mbps} Mbps`;
-                        onProgress({ stage: 'ul_done', server, ping, download, upload });
+                        const pct = Math.round((evt.upload.progress || 0) * 100);
+                        notify({ stage: 'ul_progress', server, ping, download, upload, pct });
                     }
                     if (evt.type === 'result') {
                         lastResult = evt;
@@ -190,7 +224,7 @@ module.exports = {
         const author = isInteraction ? messageOrInteraction.user : messageOrInteraction.author;
         const ephemeral = isInteraction ? isEphemeral(author.id) : false;
 
-        // Fetch nearby servers in Vietnam
+        // Fetch nearby servers in Vietnam (from cache)
         const servers = getNearbyServers();
 
         // Check if user passed a server argument directly (e.g. `f speedtest 9903` or `/speedtest server:9903`)
@@ -235,14 +269,20 @@ module.exports = {
                 }
             }
 
+            // Concurrency guard for Discord message edits to avoid queue backlog
+            let isEditing = false;
+
             const updateUI = async (data) => {
+                if (isEditing) return; // Drop frame if previous edit still sending
+                isEditing = true;
+
                 let desc = '';
                 if (data.stage === 'ping_done') {
                     desc = `📡 **Ping:** \`${data.ping}\`\n🖥️ **Server:** ${data.server}\n⏳ **[2/3]** Testing download speed...`;
-                } else if (data.stage === 'dl_done') {
-                    desc = `📡 **Ping:** \`${data.ping}\`\n⬇️ **Download:** \`${data.download}\`\n⏳ **[3/3]** Testing upload speed...`;
-                } else if (data.stage === 'ul_done') {
-                    desc = `📡 **Ping:** \`${data.ping}\`\n⬇️ **Download:** \`${data.download}\`\n⬆️ **Upload:** \`${data.upload}\`\n✨ Finalizing results...`;
+                } else if (data.stage === 'dl_progress') {
+                    desc = `📡 **Ping:** \`${data.ping}\`\n⬇️ **Download:** \`${data.download}\` (${data.pct || 0}%)\n⏳ **[2/3]** Testing download speed...`;
+                } else if (data.stage === 'ul_progress') {
+                    desc = `📡 **Ping:** \`${data.ping}\`\n⬇️ **Download:** \`${data.download}\`\n⬆️ **Upload:** \`${data.upload}\` (${data.pct || 0}%)\n⏳ **[3/3]** Testing upload speed...`;
                 }
 
                 liveEmbed.setDescription(desc);
@@ -253,7 +293,9 @@ module.exports = {
                         await replyHandle.edit({ embeds: [liveEmbed] });
                     }
                 } catch {
-                    // Ignore Discord edit rate limits
+                    // Ignore Discord rate limits safely
+                } finally {
+                    isEditing = false;
                 }
             };
 
