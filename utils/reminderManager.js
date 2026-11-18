@@ -23,10 +23,23 @@ async function checkDueReminders(client) {
                 const channel = client.channels.cache.get(reminder.channelId)
                     || await client.channels.fetch(reminder.channelId).catch(() => null);
 
+                let sent = false;
                 if (channel && channel.isTextBased()) {
-                    await channel.send({
-                        content: `⏰ <@${reminder.userId}> **Lời nhắc của bạn:** ${reminder.remindreason}`,
-                    });
+                    try {
+                        await channel.send({
+                            content: `⏰ <@${reminder.userId}> your reminder for ${reminder.remindreason}!`,
+                        });
+                        sent = true;
+                    } catch {}
+                }
+
+                if (!sent) {
+                    try {
+                        const user = await client.users.fetch(reminder.userId).catch(() => null);
+                        if (user) {
+                            await user.send(`⏰ your reminder for ${reminder.remindreason}!`);
+                        }
+                    } catch {}
                 }
             } catch (err) {
                 console.error(`Failed to send reminder [ID: ${reminder._id}]:`, err.message);

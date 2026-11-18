@@ -1,6 +1,6 @@
-const ms = require('ms');
 const { SlashCommandBuilder } = require('discord.js');
 const remindSchema = require('../../schema/remindschema');
+const { parseDuration, extractTimeAndReason } = require('../../utils/timeParser');
 const { isEphemeral } = require('../../utils/settingsManager');
 const { createShareRow } = require('../../utils/sendHelper');
 
@@ -13,7 +13,7 @@ module.exports = {
         .setDescription('to remind you about something!')
         .addStringOption(option =>
             option.setName('time')
-                .setDescription('amount of time (ex: 10m, 1h)')
+                .setDescription('amount of time (ex: 10m, 1h, 1h30m)')
                 .setRequired(true)
         )
         .addStringOption(option =>
@@ -24,15 +24,19 @@ module.exports = {
 
     run: async (client, messageOrInteraction, args) => {
         const isInteraction = messageOrInteraction.isChatInputCommand?.() || messageOrInteraction.isCommand?.();
-        let timeInput;
-        let reason;
+        let timeInput = null;
+        let duration = null;
+        let reason = null;
 
         if (isInteraction) {
             timeInput = messageOrInteraction.options.getString('time');
             reason = messageOrInteraction.options.getString('reason');
+            duration = parseDuration(timeInput);
         } else {
-            timeInput = args[0];
-            reason = args.slice(1).join(" ");
+            const extracted = extractTimeAndReason(args);
+            timeInput = extracted.timeStr;
+            duration = extracted.duration;
+            reason = extracted.reason;
         }
 
         if (!timeInput) {
@@ -42,9 +46,8 @@ module.exports = {
                 : messageOrInteraction.reply(noTime);
         }
 
-        const duration = ms(timeInput);
         if (!duration || isNaN(duration)) {
-            const invalid = "add a valid amount of time! (ex: 10m, 2h)";
+            const invalid = "add a valid amount of time! (ex: 10m, 1h, 1h30m)";
             return isInteraction
                 ? messageOrInteraction.reply({ content: invalid, ephemeral: true })
                 : messageOrInteraction.reply(invalid);
