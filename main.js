@@ -9,6 +9,7 @@ const afks = require('./schema/afkschema');
 const { startReminderChecker } = require('./utils/reminderManager');
 const { initTriggers } = require('./utils/triggerManager');
 const { initSettings, isEphemeral } = require('./utils/settingsManager');
+const { initAdminData, isBlacklisted, isCommandDisabled } = require('./utils/adminManager');
 const {
     Client,
     GatewayIntentBits,
@@ -90,6 +91,8 @@ client.on(Events.ClientReady, async () => {
             await initTriggers();
             // Load user preferences into in-memory cache
             await initSettings();
+            // Load admin data (blacklist & disabled commands) into in-memory cache
+            await initAdminData();
         } catch (err) {
             console.error('❌ Database connection error:', err);
         }
@@ -139,9 +142,13 @@ client.on(Events.ClientReady, async () => {
 client.on(Events.MessageCreate, async (message) => {
     if (message.author.bot || !message.guild) return;
 
+    // Check blacklist before anything else
+    const isUserBlacklisted = isBlacklisted(message.author.id);
+
     const prefixes = ["f ", "fuko "];
     const prefix = prefixes.find(p => message.content.toLowerCase().startsWith(p));
     if (!prefix) {
+        if (isUserBlacklisted) return; // Silently ignore triggers for blacklisted users
         const args = message.content.trim().split(/ +/g);
         const cmd = client.commands.get('cmdswithoutprfx');
         if (cmd) {
@@ -154,11 +161,20 @@ client.on(Events.MessageCreate, async (message) => {
         return;
     }
 
+    if (isUserBlacklisted) {
+        return message.reply("you are blacklisted from using this bot.").catch(() => {});
+    }
+
     const args = message.content.slice(prefix.length).trim().split(/ +/g);
     const commandName = args.shift().toLowerCase();
     const command = client.commands.get(commandName) || client.commands.get(client.aliases.get(commandName));
 
     if (!command) return;
+
+    // Check if command is disabled
+    if (isCommandDisabled(command.name)) {
+        return message.reply(`command \`${command.name}\` is currently disabled.`).catch(() => {});
+    }
 
     try {
         await command.run(client, message, args, prefix, ms, commandName, moment, url);
@@ -169,6 +185,17 @@ client.on(Events.MessageCreate, async (message) => {
 });
 
 client.on(Events.InteractionCreate, async (interaction) => {
+    // Check blacklist for all interactions
+    if (isBlacklisted(interaction.user.id)) {
+        if (interaction.isChatInputCommand() || interaction.isButton()) {
+            return interaction.reply({
+                content: 'you are blacklisted from using this bot.',
+                ephemeral: true,
+            }).catch(() => {});
+        }
+        return;
+    }
+
     // Handle "Send to channel" button clicks from ephemeral messages
     if (interaction.isButton() && interaction.customId === 'send_to_channel') {
         try {
@@ -194,6 +221,14 @@ client.on(Events.InteractionCreate, async (interaction) => {
     if (!command) {
         return interaction.reply({
             content: '❌ Lệnh không tồn tại hoặc bot chưa cập nhật.',
+            ephemeral: true,
+        }).catch(() => {});
+    }
+
+    // Check if command is disabled
+    if (isCommandDisabled(command.name)) {
+        return interaction.reply({
+            content: `command \`${command.name}\` is currently disabled.`,
             ephemeral: true,
         }).catch(() => {});
     }

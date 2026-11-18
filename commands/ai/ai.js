@@ -6,13 +6,13 @@ const { isEphemeral } = require('../../utils/settingsManager');
 const { createShareRow } = require('../../utils/sendHelper');
 
 module.exports = {
-    name: 'gpt',
-    aliases: ['ai', 'ask'],
+    name: 'ai',
+    aliases: ['gpt', 'ask'],
     category: 'AI',
-    description: 'ask gpt',
+    description: 'ask ai a question',
     data: new SlashCommandBuilder()
-        .setName('gpt')
-        .setDescription('ask gpt a question')
+        .setName('ai')
+        .setDescription('ask ai a question')
         .addStringOption(option =>
             option.setName('prompt')
                 .setDescription('your question')
