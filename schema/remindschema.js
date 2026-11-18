@@ -1,26 +1,27 @@
 const mongoose = require('mongoose');
 
-const remindschema = mongoose.Schema({
-    userId:{
+const remindschema = new mongoose.Schema({
+    userId: {
         type: String,
-        required: true
+        required: true,
     }, 
-    guildId:{
+    guildId: {
         type: String,
         required: true,
     },
-    remindreason:{
-        type: String,
-        default: null,
-    }, 
-    remindtime:{
+    channelId: {
         type: String,
         required: true,
     },
-    currenttime:{
+    remindreason: {
         type: String,
+        default: 'nhắc nhở!',
+    }, 
+    remindtime: {
+        type: Date,
         required: true,
-    }
-})
+        index: true,
+    },
+}, { timestamps: true });
 
-module.exports = mongoose.model("remind", remindschema)
+module.exports = mongoose.models.remind || mongoose.model("remind", remindschema);

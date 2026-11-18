@@ -1,81 +1,142 @@
 require("dotenv/config");
 
 const fs = require('fs');
+const path = require('path');
 const ms = require('ms');
 const moment = require('moment');
 const mongoose = require('mongoose');
 const afks = require('./schema/afkschema');
-const { Database } = require('quickmongo');
-const { Client, Intents, Collection, Routes } = require('discord.js');
-const { REST } = require('@discordjs/rest');
-const client = new Client({ intents: new Intents(32767) });
+const { startReminderChecker } = require('./utils/reminderManager');
+const { initTriggers } = require('./utils/triggerManager');
+const { initSettings, isEphemeral } = require('./utils/settingsManager');
+const {
+    Client,
+    GatewayIntentBits,
+    Partials,
+    Collection,
+    Routes,
+    REST,
+    ActivityType,
+    Events,
+} = require('discord.js');
+
+const client = new Client({
+    intents: [
+        GatewayIntentBits.Guilds,
+        GatewayIntentBits.GuildMessages,
+        GatewayIntentBits.MessageContent,
+        GatewayIntentBits.GuildMembers,
+        GatewayIntentBits.GuildVoiceStates,
+        GatewayIntentBits.GuildMessageReactions,
+        GatewayIntentBits.DirectMessages,
+    ],
+    partials: [
+        Partials.Channel,
+        Partials.Message,
+        Partials.User,
+        Partials.GuildMember,
+        Partials.Reaction,
+    ],
+});
 
 const url = process.env.mongooseConnectionString;
-const db = new Database(url);
 
-// command collections
+// Command and alias collections
 client.commands = new Collection();
-client.emitters = { client };
+client.aliases = new Collection();
 client.snipes = new Map();
 
-// load commands
-const commandFiles = fs.readdirSync('./commands/').filter(file => file.endsWith('.js'));
-for (const file of commandFiles) {
-    const command = require(`./commands/${file}`);
-    client.commands.set(command.name, command);
+// Helper to recursively collect all .js command files
+function getAllCommandFiles(dirPath = path.resolve(__dirname, 'commands')) {
+    let files = [];
+    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    for (const entry of entries) {
+        const fullPath = path.resolve(dirPath, entry.name);
+        if (entry.isDirectory()) {
+            files = files.concat(getAllCommandFiles(fullPath));
+        } else if (entry.name.endsWith('.js')) {
+            files.push(fullPath);
+        }
+    }
+    return files;
 }
 
-client.on("ready", async () => {
-    console.log('✅ Bot is online!');
-    client.user.setActivity(`your mom`);
+// Load commands recursively
+const commandFiles = getAllCommandFiles();
+for (const filePath of commandFiles) {
+    const command = require(filePath);
+    if (command.name) {
+        client.commands.set(command.name, command);
+        if (command.aliases && Array.isArray(command.aliases)) {
+            for (const alias of command.aliases) {
+                client.aliases.set(alias, command.name);
+            }
+        }
+    }
+}
+
+client.on(Events.ClientReady, async () => {
+    console.log(`✅ Bot is online as ${client.user.tag}!`);
+    console.log(`📁 Loaded ${client.commands.size} commands across categories.`);
+    client.user.setActivity('your mom', { type: ActivityType.Custom });
 
     if (url) {
         try {
-            await mongoose.connect(url, {
-                useUnifiedTopology: true,
-                useNewUrlParser: true,
-                keepAlive: true,
-            });
-            console.log('✅ Connected to database.');
+            await mongoose.connect(url);
+            console.log('✅ Connected to MongoDB.');
+            // Start persistent reminder service
+            startReminderChecker(client);
+            // Load custom triggers into in-memory cache
+            await initTriggers();
+            // Load user preferences into in-memory cache
+            await initSettings();
         } catch (err) {
             console.error('❌ Database connection error:', err);
         }
+    } else {
+        console.warn('⚠️ No mongooseConnectionString found in .env. Database features will be disabled.');
     }
 
-    // Deploy slash commands tự động khi ready
+    // Deploy slash commands automatically on ready
     try {
         const commands = [];
-        for (const file of commandFiles) {
-            const command = require(`./commands/${file}`);
+        for (const filePath of commandFiles) {
+            const command = require(filePath);
             if (command.data) {
                 commands.push(command.data.toJSON());
             }
         }
 
-        const rest = new REST({ version: '10' }).setToken(process.env.DISCORD_BOT_TOKEN);
+        if (commands.length > 0 && process.env.DISCORD_BOT_TOKEN && process.env.CLIENT_ID) {
+            const rest = new REST({ version: '10' }).setToken(process.env.DISCORD_BOT_TOKEN);
 
-        if (process.env.GUILD_ID) {
-            await rest.put(
-                `/applications/${process.env.CLIENT_ID}/guilds/${process.env.GUILD_ID}/commands`,
-                { body: commands }
-            );
-            
-            console.log('✅ Slash commands deployed to GUILD!');
-        } else {
-            await rest.put(
-                `/applications/${process.env.CLIENT_ID}/commands`,
-                { body: commands }
-            );            
-            console.log('✅ Slash commands deployed GLOBAL (mọi server)!');
-            console.log('⚠️ Lưu ý: Deploy global có thể mất 1 tiếng để hiện trên Discord.');
+            if (process.env.GUILD_ID) {
+                // Clear any leftover global commands to prevent duplicates on Discord
+                await rest.put(
+                    Routes.applicationCommands(process.env.CLIENT_ID),
+                    { body: [] }
+                );
+
+                await rest.put(
+                    Routes.applicationGuildCommands(process.env.CLIENT_ID, process.env.GUILD_ID),
+                    { body: commands }
+                );
+                console.log('✅ Slash commands deployed to GUILD!');
+            } else {
+                await rest.put(
+                    Routes.applicationCommands(process.env.CLIENT_ID),
+                    { body: commands }
+                );
+                console.log('✅ Slash commands deployed GLOBAL (all servers)!');
+                console.log('⚠️ Note: Global deployment can take up to 1 hour to propagate across Discord.');
+            }
         }
-
     } catch (error) {
         console.error('❌ Error deploying slash commands:', error);
     }
 });
 
-client.on("messageCreate", async (message) => {
+client.on(Events.MessageCreate, async (message) => {
     if (message.author.bot || !message.guild) return;
 
     const prefixes = ["f ", "fuko "];
@@ -83,44 +144,81 @@ client.on("messageCreate", async (message) => {
     if (!prefix) {
         const args = message.content.trim().split(/ +/g);
         const cmd = client.commands.get('cmdswithoutprfx');
-        if (cmd) cmd.run(client, message, args, ms, afks);
+        if (cmd) {
+            try {
+                await cmd.run(client, message, args, ms, afks);
+            } catch (err) {
+                console.error('Error running cmdswithoutprfx:', err);
+            }
+        }
         return;
     }
 
     const args = message.content.slice(prefix.length).trim().split(/ +/g);
     const commandName = args.shift().toLowerCase();
-    const command = client.commands.get(commandName);
+    const command = client.commands.get(commandName) || client.commands.get(client.aliases.get(commandName));
 
     if (!command) return;
 
     try {
-        await command.run(client, message, args, prefix, ms, commandName, moment, url, db);
+        await command.run(client, message, args, prefix, ms, commandName, moment, url);
     } catch (error) {
-        console.error(error);
-        message.reply('Có lỗi khi thực hiện lệnh.');
+        console.error(`Error running command "${commandName}":`, error);
+        message.reply('Có lỗi khi thực hiện lệnh.').catch(() => {});
     }
 });
 
-client.on("interactionCreate", async (interaction) => {
-    if (!interaction.isCommand()) return;
+client.on(Events.InteractionCreate, async (interaction) => {
+    // Handle "Send to channel" button clicks from ephemeral messages
+    if (interaction.isButton() && interaction.customId === 'send_to_channel') {
+        try {
+            const embeds = interaction.message.embeds;
+            const content = interaction.message.content;
+            if (content || (embeds && embeds.length)) {
+                await interaction.channel.send({
+                    content: content || undefined,
+                    embeds: embeds || [],
+                });
+            }
+            const { createSharedRow } = require('./utils/sendHelper');
+            await interaction.update({ components: [createSharedRow()] }).catch(() => {});
+        } catch (err) {
+            console.error('Error sharing message to channel:', err);
+        }
+        return;
+    }
+
+    if (!interaction.isChatInputCommand()) return;
 
     const command = client.commands.get(interaction.commandName);
-    if (!command) return;
+    if (!command) {
+        return interaction.reply({
+            content: '❌ Lệnh không tồn tại hoặc bot chưa cập nhật.',
+            ephemeral: true,
+        }).catch(() => {});
+    }
+
+    const ephemeral = isEphemeral(interaction.user.id);
 
     try {
-        await command.run(client, interaction, [], null, db);
+        await command.run(client, interaction, [], null, null, interaction.commandName, moment, url, ephemeral);
     } catch (error) {
-        console.error(error);
-        interaction.reply({ content: 'Có lỗi xảy ra khi xử lý slash command.', ephemeral: true });
+        console.error(`Error handling interaction "${interaction.commandName}":`, error);
+        if (interaction.replied || interaction.deferred) {
+            await interaction.followUp({ content: 'Có lỗi xảy ra khi xử lý slash command.', ephemeral: true }).catch(() => {});
+        } else {
+            await interaction.reply({ content: 'Có lỗi xảy ra khi xử lý slash command.', ephemeral: true }).catch(() => {});
+        }
     }
 });
 
-client.on("messageDelete", (message) => {
+client.on(Events.MessageDelete, (message) => {
+    if (!message.guild) return;
     client.snipes.set(message.channel.id, {
-        message: message.content,
-        author: message.author,
-        created: message.createdAt,
-        image: message.attachments.first() ? message.attachments.first().proxyURL : null,
+        message: message.content || null,
+        author: message.author || null,
+        created: message.createdAt || new Date(),
+        image: message.attachments?.first() ? (message.attachments.first().proxyURL || message.attachments.first().url) : null,
     });
 });
 

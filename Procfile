@@ -1,1 +1,1 @@
-Worker: node main.js --production
+worker: node main.js

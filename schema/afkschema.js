@@ -1,26 +1,26 @@
 const mongoose = require('mongoose');
 
-const afkschema = mongoose.Schema({
-    userId:{
+const afkschema = new mongoose.Schema({
+    userId: {
         type: String,
-        required: true
+        required: true,
     }, 
-    guildId:{
+    guildId: {
         type: String,
         required: true,
     },
-    afk:{
+    afk: {
         type: Boolean,
         default: false,
     },
-    afkreason:{
+    afkreason: {
         type: String,
         default: null,
     }, 
-    nickbefore:{
+    nickbefore: {
         type: String,
-        required: null,
-    }
-})
+        default: null,
+    },
+}, { timestamps: true });
 
-module.exports = mongoose.model("afk", afkschema)
+module.exports = mongoose.models.afk || mongoose.model("afk", afkschema);

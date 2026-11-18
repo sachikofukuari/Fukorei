@@ -1,0 +1,271 @@
+const { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, StringSelectMenuBuilder, ComponentType } = require('discord.js');
+const { spawn, execSync } = require('child_process');
+const path = require('path');
+const moment = require('moment');
+const { isEphemeral } = require('../../utils/settingsManager');
+const { createShareRow } = require('../../utils/sendHelper');
+
+const SPEEDTEST_BIN = path.resolve(__dirname, '../../bin/speedtest');
+
+/**
+ * Fetch top nearby speedtest servers in Vietnam for the dropdown
+ */
+function getNearbyServers() {
+    try {
+        const raw = execSync(`"${SPEEDTEST_BIN}" -L`, { encoding: 'utf8', timeout: 8000 });
+        const lines = raw.split('\n');
+        const servers = [];
+        for (const line of lines) {
+            const match = line.match(/^\s*(\d+)\s+(.+?)\s{2,}(.+?)\s{2,}(.+)$/);
+            if (match) {
+                servers.push({
+                    id: match[1],
+                    name: match[2].trim().slice(0, 45),
+                    location: `${match[3].trim()}, ${match[4].trim()}`.slice(0, 45),
+                });
+                if (servers.length >= 10) break;
+            }
+        }
+        return servers;
+    } catch (e) {
+        console.error('Error listing speedtest servers:', e);
+        return [];
+    }
+}
+
+/**
+ * Creates the server selection dropdown row
+ */
+function createServerSelectRow(servers, selectedId = null) {
+    if (!servers || !servers.length) return null;
+
+    const options = [
+        {
+            label: 'Auto (Best Server in VN)',
+            value: 'auto',
+            description: 'Automatically select closest server based on ping',
+            default: !selectedId || selectedId === 'auto',
+        },
+        ...servers.map(s => ({
+            label: s.name,
+            value: String(s.id),
+            description: s.location,
+            default: String(selectedId) === String(s.id),
+        })),
+    ];
+
+    const selectMenu = new StringSelectMenuBuilder()
+        .setCustomId('speedtest_select_server')
+        .setPlaceholder('🎯 Select a different server to test...')
+        .addOptions(options.slice(0, 11));
+
+    return new ActionRowBuilder().addComponents(selectMenu);
+}
+
+/**
+ * Runs official Ookla speedtest with streaming JSON progress
+ */
+function runStreamSpeedtest(serverId = null, onProgress = () => {}) {
+    return new Promise((resolve) => {
+        const args = ['--format=jsonl', '--progress=yes', '--accept-license', '--accept-gdpr'];
+        if (serverId && serverId !== 'auto') {
+            args.push('-s', String(serverId));
+        }
+
+        const child = spawn(SPEEDTEST_BIN, args);
+        let isp = 'Viettel Group';
+        let server = 'Auto';
+        let ping = '...';
+        let download = '...';
+        let upload = '...';
+        let shareUrl = null;
+        let lastResult = null;
+
+        let buffer = '';
+        child.stdout.on('data', (chunk) => {
+            buffer += chunk.toString();
+            const lines = buffer.split('\n');
+            buffer = lines.pop();
+
+            for (const line of lines) {
+                if (!line.trim()) continue;
+                try {
+                    const evt = JSON.parse(line);
+                    if (evt.type === 'servers' && evt.servers?.length) {
+                        server = `${evt.servers[0].name} (${evt.servers[0].location})`;
+                    }
+                    if (evt.type === 'ping' && evt.ping) {
+                        ping = `${evt.ping.latency.toFixed(1)} ms`;
+                        if (evt.server) server = `${evt.server.name} (${evt.server.location})`;
+                        onProgress({ stage: 'ping_done', server, ping, download, upload });
+                    }
+                    if (evt.type === 'download' && evt.download) {
+                        const mbps = (evt.download.bandwidth * 8 / 1000000).toFixed(2);
+                        download = `${mbps} Mbps`;
+                        onProgress({ stage: 'dl_done', server, ping, download, upload });
+                    }
+                    if (evt.type === 'upload' && evt.upload) {
+                        const mbps = (evt.upload.bandwidth * 8 / 1000000).toFixed(2);
+                        upload = `${mbps} Mbps`;
+                        onProgress({ stage: 'ul_done', server, ping, download, upload });
+                    }
+                    if (evt.type === 'result') {
+                        lastResult = evt;
+                        if (evt.isp) isp = evt.isp;
+                        if (evt.server) server = `${evt.server.name} (${evt.server.location})`;
+                        if (evt.ping) ping = `${evt.ping.latency.toFixed(1)} ms`;
+                        if (evt.download) download = `${(evt.download.bandwidth * 8 / 1000000).toFixed(2)} Mbps`;
+                        if (evt.upload) upload = `${(evt.upload.bandwidth * 8 / 1000000).toFixed(2)} Mbps`;
+                        if (evt.result?.url) {
+                            shareUrl = `${evt.result.url}.png`;
+                        }
+                    }
+                } catch {
+                    // Ignore non-json lines
+                }
+            }
+        });
+
+        child.on('close', (code) => {
+            resolve({
+                success: code === 0 || !!lastResult,
+                isp,
+                server,
+                ping,
+                download,
+                upload,
+                shareUrl,
+                resultUrl: lastResult?.result?.url || null
+            });
+        });
+
+        child.on('error', (err) => {
+            console.error('Speedtest process error:', err);
+            resolve({ success: false, isp, server, ping, download, upload, shareUrl: null });
+        });
+    });
+}
+
+module.exports = {
+    name: 'speedtest',
+    aliases: ['speed', 'st'],
+    category: 'Utility',
+    description: 'tests host speed',
+    data: new SlashCommandBuilder()
+        .setName('speedtest')
+        .setDescription('tests host speed'),
+
+    run: async (client, messageOrInteraction) => {
+        const isInteraction = messageOrInteraction.isChatInputCommand?.() || messageOrInteraction.isCommand?.();
+        const author = isInteraction ? messageOrInteraction.user : messageOrInteraction.author;
+        const ephemeral = isInteraction ? isEphemeral(author.id) : false;
+
+        const liveEmbed = new EmbedBuilder()
+            .setColor("#ddbec3")
+            .setTitle('🚀 Speedtest Host')
+            .setDescription('⏳ **[1/3]** Finding closest server & measuring ping...')
+            .setFooter({ text: `Requested by ${author.username}` })
+            .setTimestamp();
+
+        let replyHandle;
+        if (isInteraction) {
+            replyHandle = await messageOrInteraction.reply({
+                embeds: [liveEmbed],
+                ephemeral,
+                fetchReply: true,
+            });
+        } else {
+            replyHandle = await messageOrInteraction.reply({ embeds: [liveEmbed] });
+        }
+
+        // Fetch nearby servers in Vietnam for dropdown
+        const servers = getNearbyServers();
+
+        // Helper to update live progress
+        const updateUI = async (data) => {
+            let desc = '';
+            if (data.stage === 'ping_done') {
+                desc = `📡 **Ping:** \`${data.ping}\`\n🖥️ **Server:** ${data.server}\n⏳ **[2/3]** Testing download speed...`;
+            } else if (data.stage === 'dl_done') {
+                desc = `📡 **Ping:** \`${data.ping}\`\n⬇️ **Download:** \`${data.download}\`\n⏳ **[3/3]** Testing upload speed...`;
+            } else if (data.stage === 'ul_done') {
+                desc = `📡 **Ping:** \`${data.ping}\`\n⬇️ **Download:** \`${data.download}\`\n⬆️ **Upload:** \`${data.upload}\`\n✨ Finalizing results...`;
+            }
+
+            liveEmbed.setDescription(desc);
+            try {
+                if (isInteraction) {
+                    await messageOrInteraction.editReply({ embeds: [liveEmbed] });
+                } else {
+                    await replyHandle.edit({ embeds: [liveEmbed] });
+                }
+            } catch {
+                // Ignore Discord edit rate limits
+            }
+        };
+
+        const executeTest = async (targetServerId = null) => {
+            const result = await runStreamSpeedtest(targetServerId, updateUI);
+
+            const finalEmbed = new EmbedBuilder()
+                .setColor("#ddbec3")
+                .setTitle('🚀 Speedtest Host')
+                .addFields(
+                    { name: 'Ping:', value: `\`${result.ping}\``, inline: true },
+                    { name: 'Download:', value: `\`${result.download}\``, inline: true },
+                    { name: 'Upload:', value: `\`${result.upload}\``, inline: true },
+                    { name: 'ISP:', value: result.isp, inline: false },
+                    { name: 'Server:', value: result.server, inline: false }
+                )
+                .setFooter({
+                    text: `speedtest (Ookla) • ${moment().format('HH:mm:ss')}`,
+                    iconURL: author.displayAvatarURL ? author.displayAvatarURL({ dynamic: true }) : null
+                })
+                .setTimestamp();
+
+            if (result.shareUrl) {
+                finalEmbed.setImage(result.shareUrl);
+            }
+
+            const components = [];
+            const selectRow = createServerSelectRow(servers, targetServerId);
+            if (selectRow) components.push(selectRow);
+
+            if (ephemeral && isInteraction) {
+                components.push(createShareRow());
+            }
+
+            if (isInteraction) {
+                await messageOrInteraction.editReply({ embeds: [finalEmbed], components });
+            } else {
+                await replyHandle.edit({ embeds: [finalEmbed], components });
+            }
+
+            // Create collector for server select menu
+            const collector = replyHandle.createMessageComponentCollector({
+                componentType: ComponentType.StringSelect,
+                time: 120000,
+            });
+
+            collector.on('collect', async (selectInt) => {
+                if (selectInt.user.id !== author.id) {
+                    return selectInt.reply({ content: 'this menu is not for you!', ephemeral: true });
+                }
+
+                const chosenServer = selectInt.values[0];
+                const serverObj = servers.find(s => s.id === chosenServer);
+                const serverName = serverObj ? serverObj.name : chosenServer;
+
+                const retestEmbed = new EmbedBuilder()
+                    .setColor("#ddbec3")
+                    .setTitle('🚀 Speedtest Host')
+                    .setDescription(`⏳ Testing server **${serverName}**...\nMeasuring ping...`);
+
+                await selectInt.update({ embeds: [retestEmbed], components: [] });
+                await executeTest(chosenServer);
+            });
+        };
+
+        await executeTest(null);
+    }
+};
