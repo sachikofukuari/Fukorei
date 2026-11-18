@@ -1,4 +1,12 @@
-const { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, StringSelectMenuBuilder, ComponentType } = require('discord.js');
+const {
+    SlashCommandBuilder,
+    EmbedBuilder,
+    ActionRowBuilder,
+    StringSelectMenuBuilder,
+    ButtonBuilder,
+    ButtonStyle,
+    ComponentType,
+} = require('discord.js');
 const { spawn, execSync } = require('child_process');
 const path = require('path');
 const moment = require('moment');
@@ -36,7 +44,7 @@ function getNearbyServers() {
 /**
  * Creates the server selection dropdown row
  */
-function createServerSelectRow(servers, selectedId = null) {
+function createServerSelectRow(servers, selectedId = null, disabled = false) {
     if (!servers || !servers.length) return null;
 
     const options = [
@@ -44,22 +52,39 @@ function createServerSelectRow(servers, selectedId = null) {
             label: 'Auto (Best Server in VN)',
             value: 'auto',
             description: 'Automatically select closest server based on ping',
-            default: !selectedId || selectedId === 'auto',
+            emoji: '⚡',
+            default: selectedId === 'auto',
         },
         ...servers.map(s => ({
-            label: s.name,
+            label: s.name.slice(0, 100),
             value: String(s.id),
-            description: s.location,
+            description: s.location.slice(0, 100),
+            emoji: '🖥️',
             default: String(selectedId) === String(s.id),
         })),
     ];
 
     const selectMenu = new StringSelectMenuBuilder()
         .setCustomId('speedtest_select_server')
-        .setPlaceholder('🎯 Select a different server to test...')
-        .addOptions(options.slice(0, 11));
+        .setPlaceholder('🎯 Chọn server để speedtest...')
+        .setDisabled(disabled)
+        .addOptions(options.slice(0, 25));
 
     return new ActionRowBuilder().addComponents(selectMenu);
+}
+
+/**
+ * Creates button row with Auto-start button
+ */
+function createStartButtonRow(disabled = false) {
+    return new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+            .setCustomId('speedtest_start_auto')
+            .setLabel('Start (Auto Best Server)')
+            .setEmoji('▶️')
+            .setStyle(ButtonStyle.Success)
+            .setDisabled(disabled)
+    );
 }
 
 /**
@@ -135,7 +160,7 @@ function runStreamSpeedtest(serverId = null, onProgress = () => {}) {
                 download,
                 upload,
                 shareUrl,
-                resultUrl: lastResult?.result?.url || null
+                resultUrl: lastResult?.result?.url || null,
             });
         });
 
@@ -153,58 +178,85 @@ module.exports = {
     description: 'tests host speed',
     data: new SlashCommandBuilder()
         .setName('speedtest')
-        .setDescription('tests host speed'),
+        .setDescription('tests host speed')
+        .addStringOption(opt =>
+            opt.setName('server')
+                .setDescription('optional server ID to test directly (ex: 9903, 17757)')
+                .setRequired(false)
+        ),
 
-    run: async (client, messageOrInteraction) => {
+    run: async (client, messageOrInteraction, args) => {
         const isInteraction = messageOrInteraction.isChatInputCommand?.() || messageOrInteraction.isCommand?.();
         const author = isInteraction ? messageOrInteraction.user : messageOrInteraction.author;
         const ephemeral = isInteraction ? isEphemeral(author.id) : false;
 
-        const liveEmbed = new EmbedBuilder()
-            .setColor("#ddbec3")
-            .setTitle('🚀 Speedtest Host')
-            .setDescription('⏳ **[1/3]** Finding closest server & measuring ping...')
-            .setFooter({ text: `Requested by ${author.username}` })
-            .setTimestamp();
-
-        let replyHandle;
-        if (isInteraction) {
-            replyHandle = await messageOrInteraction.reply({
-                embeds: [liveEmbed],
-                ephemeral,
-                fetchReply: true,
-            });
-        } else {
-            replyHandle = await messageOrInteraction.reply({ embeds: [liveEmbed] });
-        }
-
-        // Fetch nearby servers in Vietnam for dropdown
+        // Fetch nearby servers in Vietnam
         const servers = getNearbyServers();
 
-        // Helper to update live progress
-        const updateUI = async (data) => {
-            let desc = '';
-            if (data.stage === 'ping_done') {
-                desc = `📡 **Ping:** \`${data.ping}\`\n🖥️ **Server:** ${data.server}\n⏳ **[2/3]** Testing download speed...`;
-            } else if (data.stage === 'dl_done') {
-                desc = `📡 **Ping:** \`${data.ping}\`\n⬇️ **Download:** \`${data.download}\`\n⏳ **[3/3]** Testing upload speed...`;
-            } else if (data.stage === 'ul_done') {
-                desc = `📡 **Ping:** \`${data.ping}\`\n⬇️ **Download:** \`${data.download}\`\n⬆️ **Upload:** \`${data.upload}\`\n✨ Finalizing results...`;
-            }
+        // Check if user passed a server argument directly (e.g. `f speedtest 9903` or `/speedtest server:9903`)
+        let directServer = null;
+        if (isInteraction) {
+            directServer = messageOrInteraction.options.getString('server')?.trim();
+        } else if (args && args[0]) {
+            directServer = args[0].trim();
+        }
 
-            liveEmbed.setDescription(desc);
-            try {
+        // Shared function to run test and update UI
+        const startTesting = async (targetServerId, interactionToAcknowledge = null, replyHandle = null) => {
+            const serverObj = servers.find(s => s.id === targetServerId);
+            const serverName = targetServerId === 'auto' || !targetServerId
+                ? 'Auto (Best Server in VN)'
+                : (serverObj ? `${serverObj.name} (${serverObj.location})` : targetServerId);
+
+            const liveEmbed = new EmbedBuilder()
+                .setColor("#ddbec3")
+                .setTitle('🚀 Speedtest Host')
+                .setDescription(`🖥️ **Server:** ${serverName}\n⏳ **[1/3]** Connecting & measuring ping...`)
+                .setFooter({ text: `Requested by ${author.username}` })
+                .setTimestamp();
+
+            if (interactionToAcknowledge) {
+                await interactionToAcknowledge.update({ embeds: [liveEmbed], components: [] });
+            } else if (replyHandle) {
                 if (isInteraction) {
-                    await messageOrInteraction.editReply({ embeds: [liveEmbed] });
+                    await messageOrInteraction.editReply({ embeds: [liveEmbed], components: [] });
                 } else {
-                    await replyHandle.edit({ embeds: [liveEmbed] });
+                    await replyHandle.edit({ embeds: [liveEmbed], components: [] });
                 }
-            } catch {
-                // Ignore Discord edit rate limits
+            } else {
+                if (isInteraction) {
+                    replyHandle = await messageOrInteraction.reply({
+                        embeds: [liveEmbed],
+                        ephemeral,
+                        fetchReply: true,
+                    });
+                } else {
+                    replyHandle = await messageOrInteraction.reply({ embeds: [liveEmbed] });
+                }
             }
-        };
 
-        const executeTest = async (targetServerId = null) => {
+            const updateUI = async (data) => {
+                let desc = '';
+                if (data.stage === 'ping_done') {
+                    desc = `📡 **Ping:** \`${data.ping}\`\n🖥️ **Server:** ${data.server}\n⏳ **[2/3]** Testing download speed...`;
+                } else if (data.stage === 'dl_done') {
+                    desc = `📡 **Ping:** \`${data.ping}\`\n⬇️ **Download:** \`${data.download}\`\n⏳ **[3/3]** Testing upload speed...`;
+                } else if (data.stage === 'ul_done') {
+                    desc = `📡 **Ping:** \`${data.ping}\`\n⬇️ **Download:** \`${data.download}\`\n⬆️ **Upload:** \`${data.upload}\`\n✨ Finalizing results...`;
+                }
+
+                liveEmbed.setDescription(desc);
+                try {
+                    if (isInteraction) {
+                        await messageOrInteraction.editReply({ embeds: [liveEmbed] });
+                    } else if (replyHandle) {
+                        await replyHandle.edit({ embeds: [liveEmbed] });
+                    }
+                } catch {
+                    // Ignore Discord edit rate limits
+                }
+            };
+
             const result = await runStreamSpeedtest(targetServerId, updateUI);
 
             const finalEmbed = new EmbedBuilder()
@@ -219,7 +271,7 @@ module.exports = {
                 )
                 .setFooter({
                     text: `speedtest (Ookla) • ${moment().format('HH:mm:ss')}`,
-                    iconURL: author.displayAvatarURL ? author.displayAvatarURL({ dynamic: true }) : null
+                    iconURL: author.displayAvatarURL ? author.displayAvatarURL({ dynamic: true }) : null,
                 })
                 .setTimestamp();
 
@@ -235,37 +287,116 @@ module.exports = {
                 components.push(createShareRow());
             }
 
+            let finalMessage;
             if (isInteraction) {
-                await messageOrInteraction.editReply({ embeds: [finalEmbed], components });
-            } else {
-                await replyHandle.edit({ embeds: [finalEmbed], components });
+                finalMessage = await messageOrInteraction.editReply({ embeds: [finalEmbed], components });
+            } else if (replyHandle) {
+                finalMessage = await replyHandle.edit({ embeds: [finalEmbed], components });
             }
 
-            // Create collector for server select menu
-            const collector = replyHandle.createMessageComponentCollector({
-                componentType: ComponentType.StringSelect,
-                time: 120000,
-            });
+            // Allow re-testing with a different server from the final result menu
+            const targetMessage = finalMessage || replyHandle;
+            if (targetMessage && targetMessage.createMessageComponentCollector) {
+                const retestCollector = targetMessage.createMessageComponentCollector({
+                    componentType: ComponentType.StringSelect,
+                    time: 90000,
+                });
 
-            collector.on('collect', async (selectInt) => {
-                if (selectInt.user.id !== author.id) {
-                    return selectInt.reply({ content: 'this menu is not for you!', ephemeral: true });
-                }
-
-                const chosenServer = selectInt.values[0];
-                const serverObj = servers.find(s => s.id === chosenServer);
-                const serverName = serverObj ? serverObj.name : chosenServer;
-
-                const retestEmbed = new EmbedBuilder()
-                    .setColor("#ddbec3")
-                    .setTitle('🚀 Speedtest Host')
-                    .setDescription(`⏳ Testing server **${serverName}**...\nMeasuring ping...`);
-
-                await selectInt.update({ embeds: [retestEmbed], components: [] });
-                await executeTest(chosenServer);
-            });
+                retestCollector.on('collect', async (selectInt) => {
+                    if (selectInt.user.id !== author.id) {
+                        return selectInt.reply({ content: 'this menu is not for you!', ephemeral: true });
+                    }
+                    const chosen = selectInt.values[0];
+                    await startTesting(chosen, selectInt, replyHandle);
+                });
+            }
         };
 
-        await executeTest(null);
+        // If user already specified a server directly, start test immediately
+        if (directServer) {
+            return await startTesting(directServer);
+        }
+
+        // Otherwise: Show server selection menu FIRST
+        const initialEmbed = new EmbedBuilder()
+            .setColor("#ddbec3")
+            .setTitle('🚀 Speedtest Host')
+            .setDescription(
+                'chọn server bên dưới để bắt đầu speedtest (hoặc bấm **Start** để tự động chọn server tốt nhất):'
+            )
+            .setFooter({ text: `Requested by ${author.username}` })
+            .setTimestamp();
+
+        const initialComponents = [];
+        const btnRow = createStartButtonRow();
+        const selectRow = createServerSelectRow(servers);
+
+        if (btnRow) initialComponents.push(btnRow);
+        if (selectRow) initialComponents.push(selectRow);
+        if (ephemeral && isInteraction) {
+            initialComponents.push(createShareRow());
+        }
+
+        let menuMessage;
+        if (isInteraction) {
+            menuMessage = await messageOrInteraction.reply({
+                embeds: [initialEmbed],
+                components: initialComponents,
+                ephemeral,
+                fetchReply: true,
+            });
+        } else {
+            menuMessage = await messageOrInteraction.reply({
+                embeds: [initialEmbed],
+                components: initialComponents,
+            });
+        }
+
+        // Component collector to wait for user to pick a server or click Start
+        const menuCollector = menuMessage.createMessageComponentCollector({
+            time: 60000,
+        });
+
+        let testStarted = false;
+
+        menuCollector.on('collect', async (componentInt) => {
+            // Ignore global send_to_channel button (handled by main.js)
+            if (componentInt.customId === 'send_to_channel' || componentInt.customId === 'sent_to_channel_done') {
+                return;
+            }
+
+            if (componentInt.user.id !== author.id) {
+                return componentInt.reply({ content: 'this menu is not for you!', ephemeral: true });
+            }
+
+            testStarted = true;
+            menuCollector.stop('started');
+
+            let chosenServer = 'auto';
+            if (componentInt.isStringSelectMenu()) {
+                chosenServer = componentInt.values[0];
+            } else if (componentInt.isButton() && componentInt.customId === 'speedtest_start_auto') {
+                chosenServer = 'auto';
+            }
+
+            await startTesting(chosenServer, componentInt, menuMessage);
+        });
+
+        menuCollector.on('end', async (_, reason) => {
+            if (!testStarted && reason === 'time') {
+                const timeoutEmbed = new EmbedBuilder()
+                    .setColor("#ddbec3")
+                    .setTitle('🚀 Speedtest Host')
+                    .setDescription('⏰ Speedtest selection timed out.');
+
+                try {
+                    if (isInteraction) {
+                        await messageOrInteraction.editReply({ embeds: [timeoutEmbed], components: [] }).catch(() => {});
+                    } else {
+                        await menuMessage.edit({ embeds: [timeoutEmbed], components: [] }).catch(() => {});
+                    }
+                } catch {}
+            }
+        });
     }
 };
