@@ -11,6 +11,26 @@ const SYSTEM_PROMPT =
     'Reply in the same language as the user. ' +
     'If you are unsure about a fact, say so briefly instead of guessing.';
 
+const MODEL_COOLDOWN_MS = 60 * 1000;
+const MODEL_TIMEOUT_MS = 20000;
+const modelCooldowns = new Map();
+
+function isTransientUnavailable(err) {
+    const status = err?.status || err?.statusCode || err?.code;
+    if (status === 429 || status === 503 || status === 504 || status === 408) return true;
+    const msg = String(err?.message || '').toLowerCase();
+    return (
+        msg.includes('503') ||
+        msg.includes('429') ||
+        msg.includes('high demand') ||
+        msg.includes('unavailable') ||
+        msg.includes('resource_exhausted') ||
+        msg.includes('rate limit') ||
+        msg.includes('timeout') ||
+        msg.includes('aborted')
+    );
+}
+
 module.exports = {
     name: 'ai',
     aliases: ['gpt', 'ask'],
@@ -68,8 +88,14 @@ module.exports = {
         // 1. Google Gemini API
         if (geminiKey) {
             try {
-                const ai = new GoogleGenAI({ apiKey: geminiKey });
-                const modelsToTry = [...new Set([
+                const ai = new GoogleGenAI({
+                    apiKey: geminiKey,
+                    httpOptions: {
+                        timeout: MODEL_TIMEOUT_MS,
+                        retryOptions: { attempts: 1 },
+                    },
+                });
+                const allModels = [...new Set([
                     process.env.GEMINI_MODEL,
                     'gemini-4-hydrogen',
                     'gemini-3.8-flash',
@@ -77,19 +103,36 @@ module.exports = {
                     'gemini-3.1-flash-lite',
                 ].filter(Boolean))];
 
+                const now = Date.now();
+                const readyModels = allModels.filter(m => (modelCooldowns.get(m) || 0) <= now);
+                const modelsToTry = readyModels.length > 0 ? readyModels : allModels;
+
                 for (const model of modelsToTry) {
                     try {
-                        const interaction = await ai.interactions.create({
-                            model: model,
-                            input: prompt,
-                            system_instruction: SYSTEM_PROMPT,
-                        });
+                        const interaction = await ai.interactions.create(
+                            {
+                                model,
+                                input: prompt,
+                                system_instruction: SYSTEM_PROMPT,
+                            },
+                            {
+                                timeout_ms: MODEL_TIMEOUT_MS,
+                                retries: { strategy: 'none' },
+                            }
+                        );
                         if (interaction?.output_text) {
                             answer = interaction.output_text.trim();
                             usedModel = model;
+                            modelCooldowns.delete(model);
                             break;
                         }
-                    } catch {
+                    } catch (err) {
+                        if (isTransientUnavailable(err)) {
+                            modelCooldowns.set(model, Date.now() + MODEL_COOLDOWN_MS);
+                            console.warn(`[ai] ${model} unavailable (${err?.status || err?.statusCode || 'transient'}), trying next model...`);
+                            continue;
+                        }
+                        // Only fall back to generateContent on the same model for non-transient API mismatches
                         try {
                             const res = await ai.models.generateContent({
                                 model,
@@ -99,9 +142,15 @@ module.exports = {
                             if (res?.text) {
                                 answer = res.text.trim();
                                 usedModel = model;
+                                modelCooldowns.delete(model);
                                 break;
                             }
-                        } catch {}
+                        } catch (err2) {
+                            if (isTransientUnavailable(err2)) {
+                                modelCooldowns.set(model, Date.now() + MODEL_COOLDOWN_MS);
+                            }
+                            console.warn(`[ai] ${model} failed:`, err2?.message || err2);
+                        }
                     }
                 }
             } catch (err) {
