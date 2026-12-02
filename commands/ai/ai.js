@@ -5,6 +5,12 @@ const axios = require('axios');
 const { isEphemeral } = require('../../utils/settingsManager');
 const { createShareRow } = require('../../utils/sendHelper');
 
+const SYSTEM_PROMPT =
+    'Be concise, direct, and accurate. Get straight to the point without filler, fluff, or unnecessary disclaimers. ' +
+    'Use short bullet points only when listing multiple items. ' +
+    'Reply in the same language as the user. ' +
+    'If you are unsure about a fact, say so briefly instead of guessing.';
+
 module.exports = {
     name: 'ai',
     aliases: ['gpt', 'ask'],
@@ -63,19 +69,20 @@ module.exports = {
         if (geminiKey) {
             try {
                 const ai = new GoogleGenAI({ apiKey: geminiKey });
-                const modelsToTry = [
+                const modelsToTry = [...new Set([
                     process.env.GEMINI_MODEL,
-                    'gemini-3.5-flash-lite',
-                    'gemini-3.1-flash-lite',
                     'gemini-4-hydrogen',
                     'gemini-3.8-flash',
-                ].filter(Boolean);
+                    'gemini-3.5-flash-lite',
+                    'gemini-3.1-flash-lite',
+                ].filter(Boolean))];
 
                 for (const model of modelsToTry) {
                     try {
                         const interaction = await ai.interactions.create({
                             model: model,
                             input: prompt,
+                            system_instruction: SYSTEM_PROMPT,
                         });
                         if (interaction?.output_text) {
                             answer = interaction.output_text.trim();
@@ -84,7 +91,11 @@ module.exports = {
                         }
                     } catch {
                         try {
-                            const res = await ai.models.generateContent({ model, contents: prompt });
+                            const res = await ai.models.generateContent({
+                                model,
+                                contents: prompt,
+                                config: { systemInstruction: SYSTEM_PROMPT },
+                            });
                             if (res?.text) {
                                 answer = res.text.trim();
                                 usedModel = model;
@@ -105,7 +116,10 @@ module.exports = {
                 const model = process.env.OPENAI_MODEL || 'gpt-4o-mini';
                 const completion = await openai.chat.completions.create({
                     model,
-                    messages: [{ role: 'user', content: prompt }],
+                    messages: [
+                        { role: 'system', content: SYSTEM_PROMPT },
+                        { role: 'user', content: prompt },
+                    ],
                     max_tokens: 1000,
                 });
                 answer = completion.choices?.[0]?.message?.content?.trim();
