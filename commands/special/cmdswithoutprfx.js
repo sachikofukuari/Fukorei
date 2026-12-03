@@ -1,4 +1,6 @@
 const { getTriggerResponse } = require('../../utils/triggerManager');
+const { isCommandDisabled } = require('../../utils/adminManager');
+const { extractDurationFromText } = require('../../utils/timeParser');
 
 module.exports = {
     name: 'cmdswithoutprfx',
@@ -94,6 +96,52 @@ module.exports = {
         if (lowerContent.startsWith("mở kênh này hộ bố")) {
             const unlockCmd = client.commands.get('unlock');
             if (unlockCmd) return unlockCmd.run(client, message, args);
+        }
+
+        // 5.5. Natural AI Chat Summarize Trigger (e.g. "ê bot tóm tắt chat", "ê bot tóm tắt 3 tiếng vừa rồi")
+        const mentionsBot = client.user && message.mentions?.users?.has(client.user.id);
+        const addressesBot = /(?:^|[\s,])(?:(?:ê|e|này|nay|alo|hey|yo|ơi|oi)\s+)?(?:bot|fuko|lunakin)(?:[\s,!?.:]|$)/iu.test(lowerContent);
+        const wantsSummary = /(?:tóm\s*tắt|tom\s*tat|tóm\s*gọn|tom\s*gon|tldr|tl;dr|summarize|summary)/iu.test(lowerContent);
+
+        if ((mentionsBot || addressesBot) && wantsSummary) {
+            if (isCommandDisabled('summarize')) {
+                return message.reply('command `summarize` is currently disabled.').catch(() => {});
+            }
+
+            const summarizeCmd = client.commands.get('summarize');
+            if (summarizeCmd && typeof summarizeCmd.executeSummarize === 'function') {
+                const extracted = extractDurationFromText(lowerContent);
+                let messageCount = null;
+                if (!extracted) {
+                    const countMatch = lowerContent.match(/(\d+)\s*(?:tin\s*nhắn|tin\s*nhan|tin|messages?|msgs?)(?![a-zA-Z\p{L}])/iu);
+                    if (countMatch) {
+                        messageCount = parseInt(countMatch[1], 10);
+                    }
+                }
+
+                const targetUser = message.mentions?.users?.find(u => !client.user || u.id !== client.user.id) || null;
+
+                let focus = null;
+                const focusMatch = message.content.match(/(?:về|ve|xem)\s+(.+)$/iu);
+                if (focusMatch) {
+                    const candidateFocus = focusMatch[1].replace(/[.,!?;:~]+$/g, '').trim();
+                    if (
+                        candidateFocus &&
+                        !/^(?:vừa\s*rồi|vua\s*roi|gần\s*đây|gan\s*day|vừa\s*qua|vua\s*qua|trước\s*đó|truoc\s*do|chat|lại|lai|đi|di|nào|nao|với|voi)$/iu.test(candidateFocus)
+                    ) {
+                        focus = candidateFocus;
+                    }
+                }
+
+                return summarizeCmd.executeSummarize(client, message, {
+                    durationMs: extracted?.durationMs || null,
+                    messageCount,
+                    focus,
+                    targetUser,
+                    targetChannel: message.channel,
+                    excludeMessageId: message.id,
+                });
+            }
         }
 
         // 6. Dynamic Custom Trigger Check (Stored in MongoDB & Cache, manageable by Owner via /trigger)
