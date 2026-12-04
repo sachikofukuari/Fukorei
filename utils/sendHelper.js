@@ -7,9 +7,8 @@ function createShareRow() {
     return new ActionRowBuilder().addComponents(
         new ButtonBuilder()
             .setCustomId('send_to_channel')
-            .setLabel('Send to channel')
+            .setLabel('send to channel')
             .setStyle(ButtonStyle.Secondary)
-            .setEmoji('📢')
     );
 }
 
@@ -20,9 +19,8 @@ function createSharedRow() {
     return new ActionRowBuilder().addComponents(
         new ButtonBuilder()
             .setCustomId('send_to_channel_done')
-            .setLabel('Sent to channel')
+            .setLabel('sent')
             .setStyle(ButtonStyle.Success)
-            .setEmoji('✅')
             .setDisabled(true)
     );
 }

@@ -78,7 +78,7 @@ module.exports = {
                 { name: "f remind (or /remind)", value: "to remind you about something!" },
                 { name: "f afk (or /afk)", value: "makes you afk!" },
                 { name: "f ai (or /ai)", value: "ask ai a question" },
-                { name: "f sum / tldr (or /summarize)", value: "tóm tắt chat (mặc định 1 tiếng, hoặc gọi 'ê bot tóm tắt ...')" },
+                { name: "f sum / tldr (or /summarize)", value: "summarize recent chat (default 1h, or say 'ê bot tóm tắt ...')" },
                 { name: "f speedtest (or /speedtest)", value: "tests the speed of the host" },
                 { name: "f math (or /math)", value: "do some math" },
                 { name: "f pick (or /pick)", value: "picks between options" },

@@ -1,7 +1,7 @@
 module.exports = {
     name: "cmds",
     aliases: ["hasagi", "sex", "prefix"],
-    description: "Các lệnh nhanh hoặc lệnh phụ",
+    description: "quick alias commands",
     run: async (client, message, args, prefix, ms, command) => {
         const blacklistArray = ["606409312411058176"];
         if (blacklistArray.includes(message.author.id)) return;

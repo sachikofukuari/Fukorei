@@ -9,7 +9,7 @@ async function pagination({ embeds, channel, interaction, author, ephemeral = tr
     const getButtons = (page) => {
         const prevBtn = new ButtonBuilder()
             .setCustomId('pag_prev')
-            .setLabel('◀')
+            .setLabel('prev')
             .setStyle(ButtonStyle.Primary)
             .setDisabled(page === 0);
 
@@ -21,7 +21,7 @@ async function pagination({ embeds, channel, interaction, author, ephemeral = tr
 
         const nextBtn = new ButtonBuilder()
             .setCustomId('pag_next')
-            .setLabel('▶')
+            .setLabel('next')
             .setStyle(ButtonStyle.Primary)
             .setDisabled(page === embeds.length - 1);
 
@@ -32,9 +32,8 @@ async function pagination({ embeds, channel, interaction, author, ephemeral = tr
             row.addComponents(
                 new ButtonBuilder()
                     .setCustomId('send_to_channel')
-                    .setLabel('Send to channel')
+                    .setLabel('send to channel')
                     .setStyle(ButtonStyle.Secondary)
-                    .setEmoji('📢')
             );
         }
 
@@ -46,9 +45,8 @@ async function pagination({ embeds, channel, interaction, author, ephemeral = tr
             ? [new ActionRowBuilder().addComponents(
                 new ButtonBuilder()
                     .setCustomId('send_to_channel')
-                    .setLabel('Send to channel')
+                    .setLabel('send to channel')
                     .setStyle(ButtonStyle.Secondary)
-                    .setEmoji('📢')
             )]
             : [];
 

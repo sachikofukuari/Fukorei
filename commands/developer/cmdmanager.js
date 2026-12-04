@@ -59,14 +59,14 @@ function buildCommandPanelView(client, page = 0, statusBanner = null, includeSha
     const onCount = allCommands.length - offCount;
 
     const lines = slice.map((c) => {
-        const cat = c.category || 'Other';
+        const cat = c.category || 'other';
         if (PROTECTED_COMMANDS.has(c.name)) {
-            return `🔒 \`${c.name}\` *(${cat})* — **Protected**`;
+            return `\`[locked]\` \`${c.name}\` (${cat})`;
         }
         if (isCommandDisabled(c.name)) {
-            return `🔴 \`${c.name}\` *(${cat})* — **OFF**`;
+            return `\`[off]\` \`${c.name}\` (${cat})`;
         }
-        return `🟢 \`${c.name}\` *(${cat})* — **ON**`;
+        return `\`[on]\` \`${c.name}\` (${cat})`;
     });
 
     const body = statusBanner
@@ -75,9 +75,9 @@ function buildCommandPanelView(client, page = 0, statusBanner = null, includeSha
 
     const embed = new EmbedBuilder()
         .setColor('#ddbec3')
-        .setTitle(`⚙️ Command Manager (🟢 ON: ${onCount} • 🔴 OFF: ${offCount})`)
-        .setDescription(body.slice(0, 4096) || 'No commands loaded.')
-        .setFooter({ text: `Page ${safePage + 1}/${totalPages} • Chọn lệnh ở menu bên dưới để Bật / Tắt ngay` })
+        .setTitle(`commands (${onCount} on, ${offCount} off)`)
+        .setDescription(body.slice(0, 4096) || 'no commands loaded.')
+        .setFooter({ text: `page ${safePage + 1}/${totalPages} • pick commands below to toggle` })
         .setTimestamp();
 
     const components = [];
@@ -86,19 +86,18 @@ function buildCommandPanelView(client, page = 0, statusBanner = null, includeSha
     if (toggleableOnPage.length > 0) {
         const selectOptions = toggleableOnPage.slice(0, 25).map(c => {
             const isOff = isCommandDisabled(c.name);
-            const actionHint = isOff ? 'OFF -> bấm để BẬT' : 'ON -> bấm để TẮT';
-            const desc = `${actionHint} • ${c.description || 'no description'}`.slice(0, 100);
+            const actionHint = isOff ? 'off -> on' : 'on -> off';
+            const desc = `${actionHint} • ${c.description || ''}`.slice(0, 100);
             return {
                 label: c.name.slice(0, 100),
                 value: c.name,
                 description: desc,
-                emoji: isOff ? '🔴' : '🟢',
             };
         });
 
         const selectMenu = new StringSelectMenuBuilder()
             .setCustomId('cmd_toggle_select')
-            .setPlaceholder('🔀 Chọn 1 hoặc nhiều lệnh để Bật/Tắt...')
+            .setPlaceholder('select commands to toggle')
             .setMinValues(1)
             .setMaxValues(selectOptions.length)
             .setDisabled(disabled)
@@ -110,23 +109,22 @@ function buildCommandPanelView(client, page = 0, statusBanner = null, includeSha
     const navRow = new ActionRowBuilder().addComponents(
         new ButtonBuilder()
             .setCustomId('cmd_prev')
-            .setLabel('◀')
+            .setLabel('prev')
             .setStyle(ButtonStyle.Primary)
             .setDisabled(disabled || safePage === 0),
         new ButtonBuilder()
             .setCustomId('cmd_page_info')
-            .setLabel(`Page ${safePage + 1}/${totalPages}`)
+            .setLabel(`${safePage + 1}/${totalPages}`)
             .setStyle(ButtonStyle.Secondary)
             .setDisabled(true),
         new ButtonBuilder()
             .setCustomId('cmd_next')
-            .setLabel('▶')
+            .setLabel('next')
             .setStyle(ButtonStyle.Primary)
             .setDisabled(disabled || safePage >= totalPages - 1),
         new ButtonBuilder()
             .setCustomId('cmd_refresh')
-            .setLabel('Refresh')
-            .setEmoji('🔄')
+            .setLabel('refresh')
             .setStyle(ButtonStyle.Secondary)
             .setDisabled(disabled)
     );
@@ -195,7 +193,7 @@ async function showCommandPanel(client, messageOrInteraction, author, isInteract
         }
 
         if (compInt.customId === 'cmd_refresh') {
-            lastBanner = '🔄 **Đã làm mới danh sách.**';
+            lastBanner = 'refreshed.';
             const view = buildCommandPanelView(client, currentPage, lastBanner, includeShare, false);
             currentPage = view.safePage;
             return compInt.update({ embeds: [view.embed], components: view.components });
@@ -208,19 +206,19 @@ async function showCommandPanel(client, messageOrInteraction, author, isInteract
                 for (const cmdName of compInt.values) {
                     if (isCommandDisabled(cmdName)) {
                         const res = await enableCommand(cmdName);
-                        if (res.success) toggledResults.push(`🟢 \`${cmdName}\` → **ON**`);
+                        if (res.success) toggledResults.push(`\`${cmdName}\` -> on`);
                     } else {
                         const res = await disableCommand(cmdName, author.username, 'toggled off in panel');
-                        if (res.success) toggledResults.push(`🔴 \`${cmdName}\` → **OFF**`);
+                        if (res.success) toggledResults.push(`\`${cmdName}\` -> off`);
                     }
                 }
 
                 lastBanner = toggledResults.length
-                    ? `✅ **Đã cập nhật:** ${toggledResults.join(' • ')}`
-                    : '⚠️ Không có thay đổi nào.';
+                    ? `toggled: ${toggledResults.join(', ')}`
+                    : 'no changes.';
             } catch (err) {
                 console.error('Error toggling command in panel:', err);
-                lastBanner = `❌ Lỗi khi lưu thay đổi: ${err.message}`;
+                lastBanner = `failed: ${err.message}`;
             }
 
             const view = buildCommandPanelView(client, currentPage, lastBanner, includeShare, false);
@@ -246,29 +244,25 @@ module.exports = {
     name: 'cmd',
     aliases: ['command', 'cmds', 'commands'],
     category: 'Developer',
-    description: 'enable or disable bot commands',
+    description: 'enable or disable commands',
     data: new SlashCommandBuilder()
         .setName('cmd')
-        .setDescription('enable or disable bot commands')
+        .setDescription('enable or disable commands')
         .addSubcommand(sub =>
             sub.setName('panel')
-                .setDescription('open interactive command status & toggle panel')
-        )
-        .addSubcommand(sub =>
-            sub.setName('list')
-                .setDescription('show all commands and toggle them on/off')
+                .setDescription('open command toggle panel')
         )
         .addSubcommand(sub =>
             sub.setName('disable')
                 .setDescription('disable a command')
                 .addStringOption(opt =>
                     opt.setName('command')
-                        .setDescription('command name to disable')
+                        .setDescription('command name')
                         .setRequired(true)
                 )
                 .addStringOption(opt =>
                     opt.setName('reason')
-                        .setDescription('reason for disabling')
+                        .setDescription('reason')
                         .setRequired(false)
                 )
         )
@@ -277,7 +271,7 @@ module.exports = {
                 .setDescription('enable a command')
                 .addStringOption(opt =>
                     opt.setName('command')
-                        .setDescription('command name to enable')
+                        .setDescription('command name')
                         .setRequired(true)
                 )
         ),
@@ -292,7 +286,7 @@ module.exports = {
         const components = (isInteraction && ephemeral) ? [createShareRow()] : [];
 
         if (!isOwner(author.id)) {
-            const noPerm = "you are not the bot dev!";
+            const noPerm = 'you are not the bot dev!';
             return isInteraction
                 ? messageOrInteraction.reply({ content: noPerm, ephemeral: true })
                 : messageOrInteraction.reply(noPerm);
@@ -309,25 +303,25 @@ module.exports = {
         } else {
             action = args[0]?.toLowerCase() || 'panel';
             cmdName = args[1]?.toLowerCase().trim();
-            reason = args.slice(2).join(" ");
+            reason = args.slice(2).join(' ');
 
             if (action === 'off') action = 'disable';
             if (action === 'on') action = 'enable';
         }
 
-        if (action === 'panel' || action === 'list') {
+        if (action === 'panel') {
             return showCommandPanel(client, messageOrInteraction, author, isInteraction, ephemeral);
         }
 
         if (action !== 'disable' && action !== 'enable') {
-            const usage = "usage: `f cmd` (mở panel), `f cmd disable <name> [reason]`, `f cmd enable <name>`";
+            const usage = 'usage: `f cmd` (panel), `f cmd disable <name> [reason]`, `f cmd enable <name>`';
             return isInteraction
                 ? messageOrInteraction.reply({ content: usage, components, ephemeral: true })
                 : messageOrInteraction.reply(usage);
         }
 
         if (!cmdName) {
-            const missing = "please specify the command name!";
+            const missing = 'missing command name!';
             return isInteraction
                 ? messageOrInteraction.reply({ content: missing, components, ephemeral: true })
                 : messageOrInteraction.reply(missing);
@@ -340,11 +334,11 @@ module.exports = {
             const result = await disableCommand(resolvedName, author.username, reason || 'disabled by owner');
             if (!result.success) {
                 return isInteraction
-                    ? messageOrInteraction.reply({ content: `❌ ${result.error}`, components, ephemeral: true })
-                    : messageOrInteraction.reply(`❌ ${result.error}`);
+                    ? messageOrInteraction.reply({ content: `${result.error}`, components, ephemeral: true })
+                    : messageOrInteraction.reply(`${result.error}`);
             }
 
-            const msg = `✅ command \`${resolvedName}\` has been **disabled**. users will not be able to use it.`;
+            const msg = `disabled \`${resolvedName}\`.`;
             return isInteraction
                 ? messageOrInteraction.reply({ content: msg, components, ephemeral })
                 : messageOrInteraction.reply(msg);
@@ -354,11 +348,11 @@ module.exports = {
             const result = await enableCommand(resolvedName);
             if (!result.success) {
                 return isInteraction
-                    ? messageOrInteraction.reply({ content: `❌ ${result.error}`, components, ephemeral: true })
-                    : messageOrInteraction.reply(`❌ ${result.error}`);
+                    ? messageOrInteraction.reply({ content: `${result.error}`, components, ephemeral: true })
+                    : messageOrInteraction.reply(`${result.error}`);
             }
 
-            const msg = `✅ command \`${resolvedName}\` has been **enabled**. everyone can use it again.`;
+            const msg = `enabled \`${resolvedName}\`.`;
             return isInteraction
                 ? messageOrInteraction.reply({ content: msg, components, ephemeral })
                 : messageOrInteraction.reply(msg);

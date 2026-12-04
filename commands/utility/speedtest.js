@@ -159,10 +159,9 @@ function createServerSelectRow(servers, page = 0, selectedId = null, disabled = 
 
     if (safePage === 0) {
         options.push({
-            label: 'Auto (Best Server)',
+            label: 'auto (best server)',
             value: 'auto',
-            description: 'Automatically select closest server based on ping',
-            emoji: '⚡',
+            description: 'auto pick closest server',
             default: selectedId === 'auto',
         });
         pageServers = list.slice(0, 24);
@@ -176,7 +175,6 @@ function createServerSelectRow(servers, page = 0, selectedId = null, disabled = 
             label: (s.name || `Server ${s.id}`).slice(0, 100),
             value: String(s.id),
             description: (s.location || 'Unknown').slice(0, 100),
-            emoji: '🖥️',
             default: String(selectedId) === String(s.id),
         });
     }
@@ -184,8 +182,8 @@ function createServerSelectRow(servers, page = 0, selectedId = null, disabled = 
     if (options.length === 0) return null;
 
     const placeholder = totalPages > 1
-        ? `🎯 Chọn server để speedtest (Trang ${safePage + 1}/${totalPages})...`
-        : '🎯 Chọn server để speedtest...';
+        ? `pick a server (page ${safePage + 1}/${totalPages})`
+        : 'pick a server';
 
     const selectMenu = new StringSelectMenuBuilder()
         .setCustomId('speedtest_select_server')
@@ -206,8 +204,7 @@ function createServerNavRow(page = 0, totalPages = 1, disabled = false, includeS
         row.addComponents(
             new ButtonBuilder()
                 .setCustomId('speedtest_start_auto')
-                .setLabel('Start (Auto Best Server)')
-                .setEmoji('▶️')
+                .setLabel('start (auto)')
                 .setStyle(ButtonStyle.Success)
                 .setDisabled(disabled)
         );
@@ -218,17 +215,17 @@ function createServerNavRow(page = 0, totalPages = 1, disabled = false, includeS
         row.addComponents(
             new ButtonBuilder()
                 .setCustomId('speedtest_srv_prev')
-                .setLabel('◀')
+                .setLabel('prev')
                 .setStyle(ButtonStyle.Primary)
                 .setDisabled(disabled || safePage === 0),
             new ButtonBuilder()
                 .setCustomId('speedtest_srv_page')
-                .setLabel(`Servers ${safePage + 1}/${totalPages}`)
+                .setLabel(`${safePage + 1}/${totalPages}`)
                 .setStyle(ButtonStyle.Secondary)
                 .setDisabled(true),
             new ButtonBuilder()
                 .setCustomId('speedtest_srv_next')
-                .setLabel('▶')
+                .setLabel('next')
                 .setStyle(ButtonStyle.Primary)
                 .setDisabled(disabled || safePage >= totalPages - 1)
         );
@@ -393,14 +390,14 @@ module.exports = {
         const startTesting = async (targetServerId, interactionToAcknowledge = null, replyHandle = null, currentPage = 0) => {
             const serverObj = servers.find(s => s.id === targetServerId);
             const serverName = targetServerId === 'auto' || !targetServerId
-                ? 'Auto (Best Server)'
+                ? 'auto (best server)'
                 : (serverObj ? `${serverObj.name} (${serverObj.location})` : targetServerId);
 
             const liveEmbed = new EmbedBuilder()
                 .setColor("#ddbec3")
-                .setTitle('🚀 Speedtest Host')
-                .setDescription(`🖥️ **Server:** ${serverName}\n⏳ **[1/3]** Connecting & measuring ping...`)
-                .setFooter({ text: `Requested by ${author.username}` })
+                .setTitle('speedtest')
+                .setDescription(`server: ${serverName}\n[1/3] measuring ping...`)
+                .setFooter({ text: `requested by ${author.username}` })
                 .setTimestamp();
 
             if (interactionToAcknowledge) {
@@ -432,11 +429,11 @@ module.exports = {
 
                 let desc = '';
                 if (data.stage === 'ping_done') {
-                    desc = `📡 **Ping:** \`${data.ping}\`\n🖥️ **Server:** ${data.server}\n⏳ **[2/3]** Testing download speed...`;
+                    desc = `ping: \`${data.ping}\`\nserver: ${data.server}\n[2/3] testing download...`;
                 } else if (data.stage === 'dl_progress') {
-                    desc = `📡 **Ping:** \`${data.ping}\`\n⬇️ **Download:** \`${data.download}\` (${data.pct || 0}%)\n⏳ **[2/3]** Testing download speed...`;
+                    desc = `ping: \`${data.ping}\`\ndownload: \`${data.download}\` (${data.pct || 0}%)\n[2/3] testing download...`;
                 } else if (data.stage === 'ul_progress') {
-                    desc = `📡 **Ping:** \`${data.ping}\`\n⬇️ **Download:** \`${data.download}\`\n⬆️ **Upload:** \`${data.upload}\` (${data.pct || 0}%)\n⏳ **[3/3]** Testing upload speed...`;
+                    desc = `ping: \`${data.ping}\`\ndownload: \`${data.download}\`\nupload: \`${data.upload}\` (${data.pct || 0}%)\n[3/3] testing upload...`;
                 }
 
                 liveEmbed.setDescription(desc);
@@ -457,16 +454,16 @@ module.exports = {
 
             const finalEmbed = new EmbedBuilder()
                 .setColor("#ddbec3")
-                .setTitle('🚀 Speedtest Host')
+                .setTitle('speedtest')
                 .addFields(
-                    { name: 'Ping:', value: `\`${result.ping}\``, inline: true },
-                    { name: 'Download:', value: `\`${result.download}\``, inline: true },
-                    { name: 'Upload:', value: `\`${result.upload}\``, inline: true },
-                    { name: 'ISP:', value: result.isp, inline: false },
-                    { name: 'Server:', value: result.server, inline: false }
+                    { name: 'ping', value: `\`${result.ping}\``, inline: true },
+                    { name: 'download', value: `\`${result.download}\``, inline: true },
+                    { name: 'upload', value: `\`${result.upload}\``, inline: true },
+                    { name: 'isp', value: result.isp, inline: false },
+                    { name: 'server', value: result.server, inline: false }
                 )
                 .setFooter({
-                    text: `speedtest (Ookla) • ${servers.length} servers loaded • ${moment().format('HH:mm:ss')}`,
+                    text: `speedtest • ${servers.length} servers • ${moment().format('HH:mm:ss')}`,
                     iconURL: author.displayAvatarURL ? author.displayAvatarURL({ dynamic: true }) : null,
                 })
                 .setTimestamp();
@@ -542,11 +539,11 @@ module.exports = {
         let menuPage = 0;
         const buildInitialEmbed = () => new EmbedBuilder()
             .setColor("#ddbec3")
-            .setTitle('🚀 Speedtest Host')
+            .setTitle('speedtest')
             .setDescription(
-                `chọn server bên dưới để bắt đầu speedtest (tổng cộng **${servers.length}** servers, hoặc bấm **Start** để tự động chọn server tốt nhất):`
+                `pick a server (${servers.length} available) or click start for auto`
             )
-            .setFooter({ text: `Requested by ${author.username} • Trang ${menuPage + 1}/${totalPages}` })
+            .setFooter({ text: `requested by ${author.username} • page ${menuPage + 1}/${totalPages}` })
             .setTimestamp();
 
         const initialComponents = buildMenuComponents(menuPage, null, false, true);
@@ -617,8 +614,8 @@ module.exports = {
             if (!testStarted && reason === 'time') {
                 const timeoutEmbed = new EmbedBuilder()
                     .setColor("#ddbec3")
-                    .setTitle('🚀 Speedtest Host')
-                    .setDescription('⏰ Speedtest selection timed out.');
+                    .setTitle('speedtest')
+                    .setDescription('timed out.');
 
                 try {
                     if (isInteraction) {

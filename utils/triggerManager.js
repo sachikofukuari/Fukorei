@@ -10,7 +10,7 @@ const BUILTIN_TRIGGERS = [
     {
         name: 'timeout_bo',
         phrases: ['khóa miệng thằng này cho bố'],
-        response: '[Action: Timeout người bị ping 5 phút]',
+        response: '[timeout mentioned user 5m]',
         specialAction: 'timeout_bo',
         ownerOnly: true,
         enabled: true,
@@ -28,7 +28,7 @@ const BUILTIN_TRIGGERS = [
     {
         name: 'lock_channel',
         phrases: ['khóa kênh này hộ bố'],
-        response: '[Action: Chạy lệnh lock]',
+        response: '[runs lock cmd]',
         specialAction: 'lock_channel',
         enabled: true,
         isBuiltin: true,
@@ -36,7 +36,7 @@ const BUILTIN_TRIGGERS = [
     {
         name: 'unlock_channel',
         phrases: ['mở kênh này hộ bố'],
-        response: '[Action: Chạy lệnh unlock]',
+        response: '[runs unlock cmd]',
         specialAction: 'unlock_channel',
         enabled: true,
         isBuiltin: true,
@@ -44,7 +44,7 @@ const BUILTIN_TRIGGERS = [
     {
         name: 'summarize_natural',
         phrases: ['ê bot tóm tắt ...'],
-        response: '[Action: AI tóm tắt chat tự nhiên]',
+        response: '[ai chat summary]',
         specialAction: 'summarize_natural',
         enabled: true,
         isBuiltin: true,
@@ -52,7 +52,7 @@ const BUILTIN_TRIGGERS = [
     {
         name: 'luong_giac',
         phrases: ['djt me luong giac', 'dmlg', 'dm luong giac', 'đjt mẹ lượng giác', 'đm lượng giác'],
-        response: '[Action: Chạy lệnh luonggiac]',
+        response: '[runs luonggiac cmd]',
         specialAction: 'luong_giac',
         enabled: true,
         isBuiltin: true,
@@ -60,7 +60,7 @@ const BUILTIN_TRIGGERS = [
     {
         name: 'how_much_is',
         phrases: ['how much is ...'],
-        response: '[Action: Chạy lệnh math]',
+        response: '[runs math cmd]',
         specialAction: 'how_much_is',
         enabled: true,
         isBuiltin: true,

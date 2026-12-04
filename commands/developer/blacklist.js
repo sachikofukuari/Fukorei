@@ -94,11 +94,11 @@ module.exports = {
 
             const embed = new EmbedBuilder()
                 .setColor("#ddbec3")
-                .setTitle(`🚫 Blacklisted Users (${list.length})`)
+                .setTitle(`blacklisted users (${list.length})`)
                 .setDescription(
                     list.map((u, i) =>
-                        `**${i + 1}.** <@${u.userId}> (\`${u.username || u.userId}\` | \`${u.userId}\`)\n└ Reason: *${u.reason}*`
-                    ).join('\n\n')
+                        `${i + 1}. <@${u.userId}> (\`${u.username || u.userId}\` | \`${u.userId}\`) - ${u.reason}`
+                    ).join('\n')
                 )
                 .setTimestamp();
 
@@ -127,11 +127,11 @@ module.exports = {
             const result = await addBlacklist(resolved.id, resolved.username, reason || 'none', author.username);
             if (!result.success) {
                 return isInteraction
-                    ? messageOrInteraction.reply({ content: `❌ ${result.error}`, components, ephemeral: true })
-                    : messageOrInteraction.reply(`❌ ${result.error}`);
+                    ? messageOrInteraction.reply({ content: `${result.error}`, components, ephemeral: true })
+                    : messageOrInteraction.reply(`${result.error}`);
             }
 
-            const msg = `✅ blacklisted **${resolved.username}** (\`${resolved.id}\`) from using the bot. (reason: *${reason || 'none'}*)`;
+            const msg = `blacklisted **${resolved.username}** (\`${resolved.id}\`) (reason: ${reason || 'none'})`;
             return isInteraction
                 ? messageOrInteraction.reply({ content: msg, components, ephemeral })
                 : messageOrInteraction.reply(msg);
@@ -141,11 +141,11 @@ module.exports = {
             const result = await removeBlacklist(resolved.id);
             if (!result.success) {
                 return isInteraction
-                    ? messageOrInteraction.reply({ content: `❌ ${result.error}`, components, ephemeral: true })
-                    : messageOrInteraction.reply(`❌ ${result.error}`);
+                    ? messageOrInteraction.reply({ content: `${result.error}`, components, ephemeral: true })
+                    : messageOrInteraction.reply(`${result.error}`);
             }
 
-            const msg = `✅ unblacklisted **${resolved.username}** (\`${resolved.id}\`). they can now use the bot again.`;
+            const msg = `unblacklisted **${resolved.username}** (\`${resolved.id}\`)`;
             return isInteraction
                 ? messageOrInteraction.reply({ content: msg, components, ephemeral })
                 : messageOrInteraction.reply(msg);

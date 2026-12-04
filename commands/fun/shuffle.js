@@ -44,10 +44,10 @@ function buildTeamEmbed(shuffledList, author) {
 
     const embed = new EmbedBuilder()
         .setColor("#ddbec3")
-        .setTitle(`🎲 Custom Teams (${shuffledList.length} players)`)
+        .setTitle(`custom teams (${shuffledList.length} players)`)
         .addFields(
-            { name: `🔵 Team 1 (${team1.length})`, value: team1List, inline: true },
-            { name: `🔴 Team 2 (${team2.length})`, value: team2List, inline: true }
+            { name: `team 1 (${team1.length})`, value: team1List, inline: true },
+            { name: `team 2 (${team2.length})`, value: team2List, inline: true }
         )
         .setFooter({
             text: `requested by ${author.username} • click reshuffle to reroll`,
@@ -56,7 +56,7 @@ function buildTeamEmbed(shuffledList, author) {
         .setTimestamp();
 
     if (team1.length !== team2.length) {
-        embed.setDescription(`⚠️ Note: Teams are uneven (${team1.length} vs ${team2.length})`);
+        embed.setDescription(`note: uneven teams (${team1.length} vs ${team2.length})`);
     }
 
     return embed;
@@ -98,9 +98,8 @@ module.exports = {
             const row = new ActionRowBuilder().addComponents(
                 new ButtonBuilder()
                     .setCustomId('reshuffle_teams')
-                    .setLabel('Reshuffle')
+                    .setLabel('reshuffle')
                     .setStyle(ButtonStyle.Primary)
-                    .setEmoji('🔀')
                     .setDisabled(disabled)
             );
 
@@ -108,9 +107,8 @@ module.exports = {
                 row.addComponents(
                     new ButtonBuilder()
                         .setCustomId('send_to_channel')
-                        .setLabel('Send to channel')
+                        .setLabel('send to channel')
                         .setStyle(ButtonStyle.Secondary)
-                        .setEmoji('📢')
                         .setDisabled(disabled)
                 );
             }

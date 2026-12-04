@@ -180,7 +180,7 @@ client.on(Events.MessageCreate, async (message) => {
         await command.run(client, message, args, prefix, ms, commandName, moment, url);
     } catch (error) {
         console.error(`Error running command "${commandName}":`, error);
-        message.reply('Có lỗi khi thực hiện lệnh.').catch(() => {});
+        message.reply('something went wrong running this command.').catch(() => {});
     }
 });
 
@@ -220,7 +220,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
     const command = client.commands.get(interaction.commandName);
     if (!command) {
         return interaction.reply({
-            content: '❌ Lệnh không tồn tại hoặc bot chưa cập nhật.',
+            content: 'command not found or not updated yet.',
             ephemeral: true,
         }).catch(() => {});
     }
@@ -240,9 +240,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
     } catch (error) {
         console.error(`Error handling interaction "${interaction.commandName}":`, error);
         if (interaction.replied || interaction.deferred) {
-            await interaction.followUp({ content: 'Có lỗi xảy ra khi xử lý slash command.', ephemeral: true }).catch(() => {});
+            await interaction.followUp({ content: 'something went wrong running this command.', ephemeral: true }).catch(() => {});
         } else {
-            await interaction.reply({ content: 'Có lỗi xảy ra khi xử lý slash command.', ephemeral: true }).catch(() => {});
+            await interaction.reply({ content: 'something went wrong running this command.', ephemeral: true }).catch(() => {});
         }
     }
 });

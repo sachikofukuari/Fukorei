@@ -96,7 +96,7 @@ async function executeSummarize(client, messageOrInteraction, opts = {}) {
         const remainingMs = USER_COOLDOWN_MS - (Date.now() - lastUsed);
         if (remainingMs > 0) {
             const waitSec = Math.ceil(remainingMs / 1000);
-            const cooldownMsg = `chờ ${waitSec} giây rồi tóm tắt tiếp nhé.`;
+            const cooldownMsg = `wait ${waitSec}s before summarizing again.`;
             return isInteraction
                 ? messageOrInteraction.reply({ content: cooldownMsg, ephemeral: true })
                 : messageOrInteraction.reply(cooldownMsg);
@@ -105,7 +105,7 @@ async function executeSummarize(client, messageOrInteraction, opts = {}) {
 
     // 2. Check channel validity & permissions
     if (!targetChannel || !targetChannel.isTextBased?.()) {
-        const badChan = 'kênh này không hỗ trợ đọc tin nhắn để tóm tắt.';
+        const badChan = "this channel doesn't support message history.";
         return isInteraction
             ? messageOrInteraction.reply({ content: badChan, ephemeral: true })
             : messageOrInteraction.reply(badChan);
@@ -113,7 +113,7 @@ async function executeSummarize(client, messageOrInteraction, opts = {}) {
 
     if (guild) {
         if (member && !member.permissionsIn(targetChannel).has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory])) {
-            const noUserPerm = 'bạn không có quyền xem lịch sử tin nhắn của kênh đó.';
+            const noUserPerm = "you don't have permission to read message history there.";
             return isInteraction
                 ? messageOrInteraction.reply({ content: noUserPerm, ephemeral: true })
                 : messageOrInteraction.reply(noUserPerm);
@@ -121,7 +121,7 @@ async function executeSummarize(client, messageOrInteraction, opts = {}) {
 
         const botMember = guild.members.me;
         if (botMember && !botMember.permissionsIn(targetChannel).has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory])) {
-            const noBotPerm = 'bot không có quyền đọc lịch sử tin nhắn ở kênh này (`ReadMessageHistory`).';
+            const noBotPerm = 'bot is missing `ReadMessageHistory` permission here.';
             return isInteraction
                 ? messageOrInteraction.reply({ content: noBotPerm, ephemeral: true })
                 : messageOrInteraction.reply(noBotPerm);
@@ -217,8 +217,8 @@ async function executeSummarize(client, messageOrInteraction, opts = {}) {
     const selected = messageCount ? collected.slice(0, messageCount) : collected.slice(0, MAX_MESSAGES);
     if (selected.length === 0) {
         const emptyNote = targetUser
-            ? `không có tin nhắn nào của **${targetUser.username}** trong ${rangeLabel}.`
-            : `không có tin nhắn nào trong ${rangeLabel} để tóm tắt.`;
+            ? `no messages from **${targetUser.username}** in ${rangeLabel}.`
+            : `no messages in ${rangeLabel} to summarize.`;
         return sendResponse(
             messageOrInteraction,
             isInteraction,
@@ -310,21 +310,21 @@ async function executeSummarize(client, messageOrInteraction, opts = {}) {
             messageOrInteraction,
             isInteraction,
             deferred,
-            { content: 'AI đang quá tải hoặc gặp lỗi, thử lại sau chút nhé.' },
+            { content: 'ai failed to respond, try again later.' },
             ephemeral
         );
     }
 
     const oldestTime = moment(ordered[0].createdTimestamp).format('HH:mm');
     const newestTime = moment(ordered[ordered.length - 1].createdTimestamp).format('HH:mm');
-    const headerNote = focus ? `> **Trọng tâm:** ${focus}\n\n` : '';
+    const headerNote = focus ? `> focus: ${focus}\n\n` : '';
 
     const embed = new EmbedBuilder()
         .setColor('#ddbec3')
-        .setTitle(`📝 Tóm tắt chat (${rangeLabel})`)
+        .setTitle(`chat summary (${rangeLabel})`)
         .setDescription(`${headerNote}${answer}`.slice(0, 4000))
         .setFooter({
-            text: `${ordered.length} tin nhắn • ${oldestTime} → ${newestTime} • model: ${usedModel || 'unknown'}`,
+            text: `${ordered.length} msgs • ${oldestTime} -> ${newestTime} • model: ${usedModel || 'unknown'}`,
             iconURL: author.displayAvatarURL ? author.displayAvatarURL({ dynamic: true }) : null,
         })
         .setTimestamp();
@@ -343,28 +343,28 @@ module.exports = {
     name: 'summarize',
     aliases: ['sum', 'tldr', 'tomtat'],
     category: 'AI',
-    description: 'tóm tắt tin nhắn trong kênh (mặc định 1 tiếng)',
+    description: 'summarize recent chat messages (default 1h)',
     data: new SlashCommandBuilder()
         .setName('summarize')
-        .setDescription('tóm tắt tin nhắn trong kênh (mặc định 1 tiếng)')
+        .setDescription('summarize recent chat messages (default 1h)')
         .addStringOption(opt =>
             opt.setName('time')
-                .setDescription('khoảng thời gian hoặc số tin (vd: 1h, 3 tiếng, 30m, 100)')
+                .setDescription('time range or message count (ex: 1h, 3 tiếng, 30m, 100)')
                 .setRequired(false)
         )
         .addStringOption(opt =>
             opt.setName('focus')
-                .setDescription('chủ đề hoặc câu hỏi muốn tập trung tóm tắt')
+                .setDescription('topic or question to focus on')
                 .setRequired(false)
         )
         .addUserOption(opt =>
             opt.setName('user')
-                .setDescription('chỉ tóm tắt tin nhắn của người này')
+                .setDescription('only summarize messages from this user')
                 .setRequired(false)
         )
         .addChannelOption(opt =>
             opt.setName('channel')
-                .setDescription('chọn kênh cần tóm tắt (mặc định kênh hiện tại)')
+                .setDescription('channel to summarize (default current)')
                 .addChannelTypes(
                     ChannelType.GuildText,
                     ChannelType.PublicThread,
@@ -398,7 +398,7 @@ module.exports = {
                     const parsed = parseNaturalDuration(timeRaw) || extractDurationFromText(timeRaw)?.durationMs;
                     if (!parsed) {
                         return messageOrInteraction.reply({
-                            content: 'thời gian không hợp lệ! thử dạng `1h`, `3 tiếng`, `30m`, hoặc số tin nhắn như `100`.',
+                            content: 'invalid time! try `1h`, `3 tiếng`, `30m`, or a message count like `100`.',
                             ephemeral: true,
                         });
                     }

@@ -27,7 +27,7 @@ async function checkDueReminders(client) {
                 if (channel && channel.isTextBased()) {
                     try {
                         await channel.send({
-                            content: `⏰ <@${reminder.userId}> your reminder for ${reminder.remindreason}!`,
+                            content: `<@${reminder.userId}> your reminder for ${reminder.remindreason}!`,
                         });
                         sent = true;
                     } catch {}
@@ -37,7 +37,7 @@ async function checkDueReminders(client) {
                     try {
                         const user = await client.users.fetch(reminder.userId).catch(() => null);
                         if (user) {
-                            await user.send(`⏰ your reminder for ${reminder.remindreason}!`);
+                            await user.send(`your reminder for ${reminder.remindreason}!`);
                         }
                     } catch {}
                 }
@@ -61,7 +61,7 @@ async function checkDueReminders(client) {
  * @param {number} [intervalMs=10000] - Polling interval in ms (default 10s)
  */
 function startReminderChecker(client, intervalMs = 10000) {
-    console.log('⏰ Reminder service started.');
+    console.log('Reminder service started.');
     // Run initial check right away
     checkDueReminders(client);
 

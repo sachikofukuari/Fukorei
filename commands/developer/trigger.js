@@ -26,7 +26,7 @@ const PAGE_SIZE = 15;
  * Formats one trigger line cleanly for the Embed description.
  */
 function formatTriggerLine(trig) {
-    const icon = trig.enabled ? '🟢' : '🔴';
+    const status = trig.enabled ? '[on]' : '[off]';
     const tag = trig.specialAction
         ? 'special'
         : (trig.phrases.length > 1
@@ -35,7 +35,7 @@ function formatTriggerLine(trig) {
 
     const previewList = trig.phrases.slice(0, 3).map(p => `\`${p}\``).join(', ');
     const more = trig.phrases.length > 3 ? ` (+${trig.phrases.length - 3})` : '';
-    const line = `${icon} \`${trig.name}\` *(${tag})* — ${previewList}${more}`;
+    const line = `\`${status}\` \`${trig.name}\` (${tag}) - ${previewList}${more}`;
     return line.length > 220 ? line.slice(0, 217) + '...' : line;
 }
 
@@ -55,27 +55,26 @@ function buildTriggerPanelView(page = 0, statusBanner = null, includeShare = fal
     const offCount = allTriggers.length - onCount;
 
     const lines = slice.map(formatTriggerLine);
-    const bodyText = lines.length > 0 ? lines.join('\n') : '*chưa có trigger nào.*';
+    const bodyText = lines.length > 0 ? lines.join('\n') : 'no triggers.';
     const description = statusBanner ? `${statusBanner}\n\n${bodyText}` : bodyText;
 
     const embed = new EmbedBuilder()
         .setColor('#ddbec3')
-        .setTitle(`⚡ Trigger Manager (🟢 ON: ${onCount} • 🔴 OFF: ${offCount} • Total: ${allTriggers.length})`)
+        .setTitle(`triggers (${onCount} on, ${offCount} off)`)
         .setDescription(description.slice(0, 4096))
-        .setFooter({ text: `Page ${safePage + 1}/${totalPages} • Chọn trigger để Bật/Tắt hoặc Xoá, hoặc bấm ➕ Tạo mới` })
+        .setFooter({ text: `page ${safePage + 1}/${totalPages} • toggle, delete, or add new` })
         .setTimestamp();
 
     const components = [];
 
     if (slice.length > 0) {
         const toggleOptions = slice.slice(0, 25).map(t => {
-            const stateHint = t.enabled ? 'ON -> TẮT' : 'OFF -> BẬT';
+            const stateHint = t.enabled ? 'on -> off' : 'off -> on';
             const phraseSample = t.phrases.slice(0, 2).join(', ');
             return {
                 label: t.name.slice(0, 100),
                 value: t.name,
                 description: `${stateHint} • ${phraseSample}`.slice(0, 100),
-                emoji: t.enabled ? '🟢' : '🔴',
             };
         });
 
@@ -83,7 +82,7 @@ function buildTriggerPanelView(page = 0, statusBanner = null, includeShare = fal
             new ActionRowBuilder().addComponents(
                 new StringSelectMenuBuilder()
                     .setCustomId('trig_toggle_select')
-                    .setPlaceholder('🔀 Chọn 1 hoặc nhiều trigger để Bật/Tắt...')
+                    .setPlaceholder('select triggers to toggle')
                     .setMinValues(1)
                     .setMaxValues(toggleOptions.length)
                     .setDisabled(disabled)
@@ -96,8 +95,7 @@ function buildTriggerPanelView(page = 0, statusBanner = null, includeShare = fal
             return {
                 label: t.name.slice(0, 100),
                 value: t.name,
-                description: `Xoá: ${phraseSample}`.slice(0, 100),
-                emoji: '🗑️',
+                description: `delete • ${phraseSample}`.slice(0, 100),
             };
         });
 
@@ -105,7 +103,7 @@ function buildTriggerPanelView(page = 0, statusBanner = null, includeShare = fal
             new ActionRowBuilder().addComponents(
                 new StringSelectMenuBuilder()
                     .setCustomId('trig_delete_select')
-                    .setPlaceholder('🗑️ Chọn trigger để xoá...')
+                    .setPlaceholder('select a trigger to delete')
                     .setMinValues(1)
                     .setMaxValues(1)
                     .setDisabled(disabled)
@@ -117,29 +115,27 @@ function buildTriggerPanelView(page = 0, statusBanner = null, includeShare = fal
     const buttonRow = new ActionRowBuilder().addComponents(
         new ButtonBuilder()
             .setCustomId('trig_prev')
-            .setLabel('◀')
+            .setLabel('prev')
             .setStyle(ButtonStyle.Primary)
             .setDisabled(disabled || safePage === 0),
         new ButtonBuilder()
             .setCustomId('trig_page_info')
-            .setLabel(`Page ${safePage + 1}/${totalPages}`)
+            .setLabel(`${safePage + 1}/${totalPages}`)
             .setStyle(ButtonStyle.Secondary)
             .setDisabled(true),
         new ButtonBuilder()
             .setCustomId('trig_next')
-            .setLabel('▶')
+            .setLabel('next')
             .setStyle(ButtonStyle.Primary)
             .setDisabled(disabled || safePage >= totalPages - 1),
         new ButtonBuilder()
             .setCustomId('trig_create_modal')
-            .setLabel('Tạo mới')
-            .setEmoji('➕')
+            .setLabel('new')
             .setStyle(ButtonStyle.Success)
             .setDisabled(disabled),
         new ButtonBuilder()
             .setCustomId('trig_refresh')
-            .setLabel('Refresh')
-            .setEmoji('🔄')
+            .setLabel('refresh')
             .setStyle(ButtonStyle.Secondary)
             .setDisabled(disabled)
     );
@@ -208,7 +204,7 @@ async function showTriggerPanel(messageOrInteraction, author, isInteraction, eph
         }
 
         if (compInt.customId === 'trig_refresh') {
-            lastBanner = '🔄 **Đã làm mới danh sách trigger.**';
+            lastBanner = 'refreshed.';
             const view = buildTriggerPanelView(currentPage, lastBanner, includeShare, false);
             currentPage = view.safePage;
             return compInt.update({ embeds: [view.embed], components: view.components });
@@ -221,13 +217,13 @@ async function showTriggerPanel(messageOrInteraction, author, isInteraction, eph
                 for (const name of compInt.values) {
                     const res = await toggleTrigger(name);
                     if (res.success) {
-                        changes.push(`${res.trigger.enabled ? '🟢' : '🔴'} \`${res.trigger.name}\` → **${res.trigger.enabled ? 'ON' : 'OFF'}**`);
+                        changes.push(`\`${res.trigger.name}\` -> ${res.trigger.enabled ? 'on' : 'off'}`);
                     }
                 }
-                lastBanner = changes.length ? `✅ **Đã cập nhật:** ${changes.join(' • ')}` : '⚠️ Không có thay đổi.';
+                lastBanner = changes.length ? `toggled: ${changes.join(', ')}` : 'no changes.';
             } catch (err) {
                 console.error('Error toggling trigger in panel:', err);
-                lastBanner = `❌ Lỗi khi cập nhật trigger: ${err.message}`;
+                lastBanner = `failed: ${err.message}`;
             }
             const view = buildTriggerPanelView(currentPage, lastBanner, includeShare, false);
             return compInt.editReply({ embeds: [view.embed], components: view.components }).catch(() => {});
@@ -239,11 +235,11 @@ async function showTriggerPanel(messageOrInteraction, author, isInteraction, eph
                 const targetName = compInt.values[0];
                 const res = await deleteTrigger(targetName);
                 lastBanner = res.success
-                    ? `🗑️ **Đã xoá trigger:** \`${res.trigger.name}\``
-                    : `❌ ${res.error}`;
+                    ? `deleted \`${res.trigger.name}\``
+                    : `${res.error}`;
             } catch (err) {
                 console.error('Error deleting trigger in panel:', err);
-                lastBanner = `❌ Lỗi khi xoá trigger: ${err.message}`;
+                lastBanner = `failed: ${err.message}`;
             }
 
             const totalPagesAfter = Math.max(1, Math.ceil(getAllTriggers().length / PAGE_SIZE));
@@ -257,11 +253,11 @@ async function showTriggerPanel(messageOrInteraction, author, isInteraction, eph
             const modalId = `trig_modal_${panelMessage.id}_${Date.now()}`;
             const modal = new ModalBuilder()
                 .setCustomId(modalId)
-                .setTitle('➕ Tạo Trigger Mới');
+                .setTitle('new trigger');
 
             const nameInput = new TextInputBuilder()
                 .setCustomId('trig_name')
-                .setLabel('Tên chung cho trigger (vd: chao_hoi)')
+                .setLabel('trigger name (ex: chao_hoi)')
                 .setPlaceholder('chao_hoi')
                 .setStyle(TextInputStyle.Short)
                 .setMaxLength(40)
@@ -269,16 +265,16 @@ async function showTriggerPanel(messageOrInteraction, author, isInteraction, eph
 
             const phrasesInput = new TextInputBuilder()
                 .setCustomId('trig_phrases')
-                .setLabel('Các câu kích hoạt (cách nhau bởi dấu phẩy)')
-                .setPlaceholder('chào bot, hi bot, alo bot')
+                .setLabel('trigger phrases (comma separated)')
+                .setPlaceholder('hi bot, alo bot')
                 .setStyle(TextInputStyle.Short)
                 .setMaxLength(300)
                 .setRequired(true);
 
             const responseInput = new TextInputBuilder()
                 .setCustomId('trig_response')
-                .setLabel('Nội dung bot sẽ trả lời')
-                .setPlaceholder('hello fen!')
+                .setLabel('bot response')
+                .setPlaceholder('yo')
                 .setStyle(TextInputStyle.Paragraph)
                 .setMaxLength(1800)
                 .setRequired(true);
@@ -303,15 +299,15 @@ async function showTriggerPanel(messageOrInteraction, author, isInteraction, eph
 
                 const addRes = await addTrigger(rawName, rawPhrases, rawResponse, author.username);
                 if (!addRes.success) {
-                    return modalInt.reply({ content: `❌ ${addRes.error}`, ephemeral: true });
+                    return modalInt.reply({ content: `${addRes.error}`, ephemeral: true });
                 }
 
                 await modalInt.reply({
-                    content: `✅ Đã ${addRes.isNew ? 'tạo' : 'cập nhật'} trigger \`${addRes.trigger.name}\` (${addRes.trigger.phrases.length} phrase).`,
+                    content: `${addRes.isNew ? 'created' : 'updated'} trigger \`${addRes.trigger.name}\` (${addRes.trigger.phrases.length} phrases).`,
                     ephemeral: true,
                 });
 
-                lastBanner = `➕ **Đã ${addRes.isNew ? 'tạo' : 'cập nhật'}:** \`${addRes.trigger.name}\` (${addRes.trigger.phrases.map(p => `\`${p}\``).join(', ')})`;
+                lastBanner = `${addRes.isNew ? 'created' : 'updated'} \`${addRes.trigger.name}\` (${addRes.trigger.phrases.map(p => `\`${p}\``).join(', ')})`;
                 const view = buildTriggerPanelView(currentPage, lastBanner, includeShare, false);
 
                 if (isInteraction) {
@@ -343,40 +339,36 @@ module.exports = {
     name: 'trigger',
     aliases: ['trig', 'customtrigger', 'triggers'],
     category: 'Developer',
-    description: 'manage cmdswithoutprfx triggers (toggle, delete, create)',
+    description: 'manage no-prefix triggers',
     data: new SlashCommandBuilder()
         .setName('trigger')
-        .setDescription('manage cmdswithoutprfx triggers')
+        .setDescription('manage no-prefix triggers')
         .addSubcommand(sub =>
             sub.setName('panel')
-                .setDescription('open interactive trigger manager embed')
-        )
-        .addSubcommand(sub =>
-            sub.setName('list')
-                .setDescription('show all triggers with status and interactive controls')
+                .setDescription('open trigger panel')
         )
         .addSubcommand(sub =>
             sub.setName('add')
-                .setDescription('add or update a grouped trigger')
+                .setDescription('add or update a trigger')
                 .addStringOption(opt =>
                     opt.setName('name')
-                        .setDescription('common trigger name (ex: chao_hoi)')
+                        .setDescription('trigger name (ex: chao_hoi)')
                         .setRequired(true)
                 )
                 .addStringOption(opt =>
                     opt.setName('phrases')
-                        .setDescription('trigger phrases separated by comma (ex: hi bot, alo bot)')
+                        .setDescription('phrases separated by comma (ex: hi bot, alo bot)')
                         .setRequired(true)
                 )
                 .addStringOption(opt =>
                     opt.setName('response')
-                        .setDescription('bot response')
+                        .setDescription('bot reply')
                         .setRequired(true)
                 )
         )
         .addSubcommand(sub =>
             sub.setName('toggle')
-                .setDescription('toggle a trigger ON/OFF by name')
+                .setDescription('toggle a trigger on or off')
                 .addStringOption(opt =>
                     opt.setName('name')
                         .setDescription('trigger name')
@@ -385,7 +377,7 @@ module.exports = {
         )
         .addSubcommand(sub =>
             sub.setName('remove')
-                .setDescription('delete a trigger by name')
+                .setDescription('delete a trigger')
                 .addStringOption(opt =>
                     opt.setName('name')
                         .setDescription('trigger name or phrase')
@@ -403,7 +395,7 @@ module.exports = {
         const components = (isInteraction && ephemeral) ? [createShareRow()] : [];
 
         if (!isOwner(author.id)) {
-            const noPerm = "you are not the bot dev!";
+            const noPerm = 'you are not the bot dev!';
             return isInteraction
                 ? messageOrInteraction.reply({ content: noPerm, ephemeral: true })
                 : messageOrInteraction.reply(noPerm);
@@ -431,7 +423,6 @@ module.exports = {
                     phrases = parts[1];
                     response = parts.slice(2).join(' | ');
                 } else if (parts.length === 2) {
-                    // Backward-compatible 2-part syntax: f trigger add <word> | <response>
                     name = parts[0];
                     phrases = parts[0];
                     response = parts[1];
@@ -452,13 +443,13 @@ module.exports = {
             }
         }
 
-        if (sub === 'panel' || sub === 'list') {
+        if (sub === 'panel') {
             return showTriggerPanel(messageOrInteraction, author, isInteraction, ephemeral);
         }
 
         if (sub === 'add') {
             if (!name || !phrases || !response) {
-                const usage = "usage: `f trigger add <tên_chung> | <câu 1, câu 2> | <câu trả lời>` (hoặc `f trigger` để mở panel)";
+                const usage = 'usage: `f trigger add <name> | <phrase1, phrase2> | <reply>` (or `f trigger` for panel)';
                 return isInteraction
                     ? messageOrInteraction.reply({ content: usage, components, ephemeral: true })
                     : messageOrInteraction.reply(usage);
@@ -468,21 +459,21 @@ module.exports = {
                 const result = await addTrigger(name, phrases, response, author.username);
                 if (!result.success) {
                     return isInteraction
-                        ? messageOrInteraction.reply({ content: `❌ ${result.error}`, components, ephemeral: true })
-                        : messageOrInteraction.reply(`❌ ${result.error}`);
+                        ? messageOrInteraction.reply({ content: `${result.error}`, components, ephemeral: true })
+                        : messageOrInteraction.reply(`${result.error}`);
                 }
 
                 const t = result.trigger;
                 const replyText = result.isNew
-                    ? `✅ created trigger \`${t.name}\` (${t.phrases.map(p => `\`${p}\``).join(', ')}) -> ${t.response}`
-                    : `✅ updated trigger \`${t.name}\` (${t.phrases.map(p => `\`${p}\``).join(', ')}) -> ${t.response}`;
+                    ? `created trigger \`${t.name}\` (${t.phrases.map(p => `\`${p}\``).join(', ')}) -> ${t.response}`
+                    : `updated trigger \`${t.name}\` (${t.phrases.map(p => `\`${p}\``).join(', ')}) -> ${t.response}`;
 
                 return isInteraction
                     ? messageOrInteraction.reply({ content: replyText, components, ephemeral })
                     : messageOrInteraction.reply(replyText);
             } catch (err) {
                 console.error(err);
-                const errText = "error adding trigger: " + err.message;
+                const errText = 'error adding trigger: ' + err.message;
                 return isInteraction
                     ? messageOrInteraction.reply({ content: errText, ephemeral: true })
                     : messageOrInteraction.reply(errText);
@@ -491,7 +482,7 @@ module.exports = {
 
         if (sub === 'toggle') {
             if (!name) {
-                const usage = "missing trigger name! `ex: f trigger toggle who_asked`";
+                const usage = 'missing trigger name! `ex: f trigger toggle who_asked`';
                 return isInteraction
                     ? messageOrInteraction.reply({ content: usage, ephemeral: true })
                     : messageOrInteraction.reply(usage);
@@ -504,17 +495,17 @@ module.exports = {
 
                 if (!res.success) {
                     return isInteraction
-                        ? messageOrInteraction.reply({ content: `❌ ${res.error}`, components, ephemeral: true })
-                        : messageOrInteraction.reply(`❌ ${res.error}`);
+                        ? messageOrInteraction.reply({ content: `${res.error}`, components, ephemeral: true })
+                        : messageOrInteraction.reply(`${res.error}`);
                 }
 
-                const replyText = `${res.trigger.enabled ? '🟢' : '🔴'} trigger \`${res.trigger.name}\` is now **${res.trigger.enabled ? 'ON' : 'OFF'}**.`;
+                const replyText = `trigger \`${res.trigger.name}\` is now **${res.trigger.enabled ? 'on' : 'off'}**.`;
                 return isInteraction
                     ? messageOrInteraction.reply({ content: replyText, components, ephemeral })
                     : messageOrInteraction.reply(replyText);
             } catch (err) {
                 console.error(err);
-                const errText = "error toggling trigger: " + err.message;
+                const errText = 'error toggling trigger: ' + err.message;
                 return isInteraction
                     ? messageOrInteraction.reply({ content: errText, ephemeral: true })
                     : messageOrInteraction.reply(errText);
@@ -523,7 +514,7 @@ module.exports = {
 
         if (sub === 'remove') {
             if (!name) {
-                const usage = "missing trigger name! `ex: f trigger del <name>`";
+                const usage = 'missing trigger name! `ex: f trigger del <name>`';
                 return isInteraction
                     ? messageOrInteraction.reply({ content: usage, ephemeral: true })
                     : messageOrInteraction.reply(usage);
@@ -532,26 +523,26 @@ module.exports = {
             try {
                 const result = await deleteTrigger(name);
                 if (result.success) {
-                    const successText = `🗑️ deleted trigger: \`${result.trigger.name}\``;
+                    const successText = `deleted trigger: \`${result.trigger.name}\``;
                     return isInteraction
                         ? messageOrInteraction.reply({ content: successText, components, ephemeral })
                         : messageOrInteraction.reply(successText);
                 } else {
-                    const notFoundText = `❌ ${result.error}`;
+                    const notFoundText = `${result.error}`;
                     return isInteraction
                         ? messageOrInteraction.reply({ content: notFoundText, ephemeral: true })
                         : messageOrInteraction.reply(notFoundText);
                 }
             } catch (err) {
                 console.error(err);
-                const errText = "error deleting trigger: " + err.message;
+                const errText = 'error deleting trigger: ' + err.message;
                 return isInteraction
                     ? messageOrInteraction.reply({ content: errText, ephemeral: true })
                     : messageOrInteraction.reply(errText);
             }
         }
 
-        const guide = "usage: `f trigger` (mở panel), `f trigger add <name> | <phrases> | <response>`, `f trigger toggle <name>`, `f trigger del <name>`";
+        const guide = 'usage: `f trigger` (panel), `f trigger add <name> | <phrases> | <reply>`, `f trigger toggle <name>`, `f trigger del <name>`';
         return isInteraction
             ? messageOrInteraction.reply({ content: guide, components, ephemeral: true })
             : messageOrInteraction.reply(guide);
