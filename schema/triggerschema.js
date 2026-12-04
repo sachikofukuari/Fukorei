@@ -1,7 +1,7 @@
 const mongoose = require('mongoose');
 
 const triggerschema = new mongoose.Schema({
-    trigger: {
+    name: {
         type: String,
         required: true,
         unique: true,
@@ -9,15 +9,31 @@ const triggerschema = new mongoose.Schema({
         trim: true,
         index: true,
     },
+    phrases: {
+        type: [String],
+        default: [],
+    },
     response: {
         type: String,
-        required: true,
-        trim: true,
+        default: '',
+    },
+    enabled: {
+        type: Boolean,
+        default: true,
+    },
+    deleted: {
+        type: Boolean,
+        default: false,
+    },
+    isBuiltin: {
+        type: Boolean,
+        default: false,
     },
     addedBy: {
         type: String,
-        required: true,
+        default: 'system',
     },
 }, { timestamps: true });
 
-module.exports = mongoose.models.customtrigger || mongoose.model("customtrigger", triggerschema);
+// Use 'managedtrigger' collection to avoid any legacy unique-index conflict on old schemas
+module.exports = mongoose.models.managedtrigger || mongoose.model("managedtrigger", triggerschema);

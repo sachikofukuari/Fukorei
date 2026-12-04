@@ -14,12 +14,17 @@ const disabledCommandsCache = new Map();
 const PROTECTED_COMMANDS = new Set([
     'cmd',
     'command',
+    'cmds',
     'commands',
     'dev',
     'developer',
     'blacklist',
     'bl',
     'block',
+    'trigger',
+    'trig',
+    'customtrigger',
+    'triggers',
 ]);
 
 /**

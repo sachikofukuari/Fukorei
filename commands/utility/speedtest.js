@@ -5,14 +5,31 @@ const {
     StringSelectMenuBuilder,
     ButtonBuilder,
     ButtonStyle,
-    ComponentType,
 } = require('discord.js');
-const { spawn, execSync } = require('child_process');
+const { spawn, exec } = require('child_process');
+const { promisify } = require('util');
 const fs = require('fs');
 const path = require('path');
+const axios = require('axios');
 const moment = require('moment');
 const { isEphemeral } = require('../../utils/settingsManager');
 const { createShareRow } = require('../../utils/sendHelper');
+
+const execAsync = promisify(exec);
+
+const GLOBAL_HUB_QUERIES = [
+    'Singapore',
+    'Hong Kong',
+    'Tokyo',
+    'Seoul',
+    'Frankfurt',
+    'London',
+    'New York',
+    'Los Angeles',
+    'Sydney',
+    'Ho Chi Minh',
+    'Ha Noi',
+];
 
 function resolveSpeedtestBin() {
     const binDir = path.resolve(__dirname, '../../bin');
@@ -38,76 +55,141 @@ function resolveSpeedtestBin() {
 
 const SPEEDTEST_BIN = resolveSpeedtestBin();
 
-// In-memory cache for nearby servers to avoid running blocking execSync repeatedly
+// In-memory cache for available servers (6 hours)
+const CACHE_TTL_MS = 6 * 3600 * 1000;
 let cachedServers = null;
 let lastCacheTime = 0;
 
 /**
- * Fetch top nearby speedtest servers in Vietnam for the dropdown (cached in RAM)
+ * Fetch nearest + global Ookla speedtest servers (deduplicated, cached in RAM)
+ * @returns {Promise<Array<{ id: string, name: string, location: string }>>}
  */
-function getNearbyServers() {
+async function getAvailableServers() {
     const now = Date.now();
-    if (cachedServers && cachedServers.length > 0 && (now - lastCacheTime < 6 * 3600 * 1000)) {
+    if (cachedServers && cachedServers.length > 0 && (now - lastCacheTime < CACHE_TTL_MS)) {
         return cachedServers;
     }
 
-    try {
-        const raw = execSync(`"${SPEEDTEST_BIN}" -L`, { encoding: 'utf8', timeout: 5000 });
-        const lines = raw.split('\n');
-        const servers = [];
-        for (const line of lines) {
-            const match = line.match(/^\s*(\d+)\s+(.+?)\s{2,}(.+?)\s{2,}(.+)$/);
-            if (match) {
-                servers.push({
-                    id: match[1],
-                    name: match[2].trim().slice(0, 45),
-                    location: `${match[3].trim()}, ${match[4].trim()}`.slice(0, 45),
-                });
-                if (servers.length >= 10) break;
+    const serverMap = new Map();
+    const addServer = (id, name, location) => {
+        const sid = String(id || '').trim();
+        if (!sid || serverMap.has(sid)) return;
+        const cleanName = String(name || `Server ${sid}`).trim().slice(0, 90) || `Server ${sid}`;
+        const cleanLocation = String(location || 'Unknown location').trim().slice(0, 95) || 'Unknown location';
+        serverMap.set(sid, {
+            id: sid,
+            name: cleanName,
+            location: cleanLocation,
+        });
+    };
+
+    const localCliPromise = execAsync(`"${SPEEDTEST_BIN}" -L`, { encoding: 'utf8', timeout: 6000 })
+        .then(({ stdout }) => {
+            const lines = (stdout || '').split('\n');
+            for (const line of lines) {
+                const match = line.match(/^\s*(\d+)\s+(.+?)\s{2,}(.+?)\s{2,}(.+)$/);
+                if (match) {
+                    addServer(match[1], match[2], `${match[3].trim()}, ${match[4].trim()}`);
+                }
             }
-        }
-        if (servers.length > 0) {
-            cachedServers = servers;
-            lastCacheTime = now;
-        }
+        })
+        .catch((err) => {
+            console.warn('Local speedtest -L skipped:', err.message);
+        });
+
+    const nearestApiPromise = axios
+        .get('https://www.speedtest.net/api/js/servers?engine=js&https_functional=true&limit=25', { timeout: 4000 })
+        .then((res) => {
+            if (Array.isArray(res.data)) {
+                for (const s of res.data) {
+                    addServer(s.id, s.sponsor || s.name, [s.name, s.country].filter(Boolean).join(', '));
+                }
+            }
+        })
+        .catch(() => {});
+
+    const hubPromises = GLOBAL_HUB_QUERIES.map((q) =>
+        axios
+            .get(`https://www.speedtest.net/api/js/servers?engine=js&https_functional=true&search=${encodeURIComponent(q)}&limit=5`, { timeout: 4000 })
+            .then((res) => {
+                if (Array.isArray(res.data)) {
+                    for (const s of res.data) {
+                        addServer(s.id, s.sponsor || s.name, [s.name, s.country].filter(Boolean).join(', '));
+                    }
+                }
+            })
+            .catch(() => {})
+    );
+
+    // Wait for local CLI and nearest API first, plus all regional hub queries
+    await Promise.allSettled([localCliPromise, nearestApiPromise, ...hubPromises]);
+
+    const servers = Array.from(serverMap.values());
+    if (servers.length > 0) {
+        cachedServers = servers;
+        lastCacheTime = now;
         return servers;
-    } catch (e) {
-        console.error('Error listing speedtest servers:', e);
-        return cachedServers || [];
     }
+
+    return cachedServers || [];
 }
 
-// Pre-warm server cache on module load
-try {
-    getNearbyServers();
-} catch {}
+// Non-blocking pre-warm server cache on module load
+getAvailableServers().catch(() => {});
 
 /**
- * Creates the server selection dropdown row
+ * Computes total pages for Discord's 25-option select menu.
+ * Page 0 holds "Auto (Best Server)" + up to 24 servers; subsequent pages hold 25 servers each.
  */
-function createServerSelectRow(servers, selectedId = null, disabled = false) {
-    if (!servers || !servers.length) return null;
+function getTotalServerPages(servers) {
+    if (!servers || servers.length <= 24) return 1;
+    return 1 + Math.ceil((servers.length - 24) / 25);
+}
 
-    const options = [
-        {
-            label: 'Auto (Best Server in VN)',
+/**
+ * Creates the server selection dropdown row for a specific page
+ */
+function createServerSelectRow(servers, page = 0, selectedId = null, disabled = false) {
+    const totalPages = getTotalServerPages(servers);
+    const safePage = Math.max(0, Math.min(page, totalPages - 1));
+    const list = Array.isArray(servers) ? servers : [];
+
+    let pageServers;
+    const options = [];
+
+    if (safePage === 0) {
+        options.push({
+            label: 'Auto (Best Server)',
             value: 'auto',
             description: 'Automatically select closest server based on ping',
             emoji: '⚡',
             default: selectedId === 'auto',
-        },
-        ...servers.map(s => ({
-            label: s.name.slice(0, 100),
+        });
+        pageServers = list.slice(0, 24);
+    } else {
+        const start = 24 + (safePage - 1) * 25;
+        pageServers = list.slice(start, start + 25);
+    }
+
+    for (const s of pageServers) {
+        options.push({
+            label: (s.name || `Server ${s.id}`).slice(0, 100),
             value: String(s.id),
-            description: s.location.slice(0, 100),
+            description: (s.location || 'Unknown').slice(0, 100),
             emoji: '🖥️',
             default: String(selectedId) === String(s.id),
-        })),
-    ];
+        });
+    }
+
+    if (options.length === 0) return null;
+
+    const placeholder = totalPages > 1
+        ? `🎯 Chọn server để speedtest (Trang ${safePage + 1}/${totalPages})...`
+        : '🎯 Chọn server để speedtest...';
 
     const selectMenu = new StringSelectMenuBuilder()
         .setCustomId('speedtest_select_server')
-        .setPlaceholder('🎯 Chọn server để speedtest...')
+        .setPlaceholder(placeholder.slice(0, 150))
         .setDisabled(disabled)
         .addOptions(options.slice(0, 25));
 
@@ -115,22 +197,49 @@ function createServerSelectRow(servers, selectedId = null, disabled = false) {
 }
 
 /**
- * Creates button row with Auto-start button
+ * Creates button row with Auto-start button + server list pagination controls
  */
-function createStartButtonRow(disabled = false) {
-    return new ActionRowBuilder().addComponents(
-        new ButtonBuilder()
-            .setCustomId('speedtest_start_auto')
-            .setLabel('Start (Auto Best Server)')
-            .setEmoji('▶️')
-            .setStyle(ButtonStyle.Success)
-            .setDisabled(disabled)
-    );
+function createServerNavRow(page = 0, totalPages = 1, disabled = false, includeStart = true) {
+    const row = new ActionRowBuilder();
+
+    if (includeStart) {
+        row.addComponents(
+            new ButtonBuilder()
+                .setCustomId('speedtest_start_auto')
+                .setLabel('Start (Auto Best Server)')
+                .setEmoji('▶️')
+                .setStyle(ButtonStyle.Success)
+                .setDisabled(disabled)
+        );
+    }
+
+    if (totalPages > 1) {
+        const safePage = Math.max(0, Math.min(page, totalPages - 1));
+        row.addComponents(
+            new ButtonBuilder()
+                .setCustomId('speedtest_srv_prev')
+                .setLabel('◀')
+                .setStyle(ButtonStyle.Primary)
+                .setDisabled(disabled || safePage === 0),
+            new ButtonBuilder()
+                .setCustomId('speedtest_srv_page')
+                .setLabel(`Servers ${safePage + 1}/${totalPages}`)
+                .setStyle(ButtonStyle.Secondary)
+                .setDisabled(true),
+            new ButtonBuilder()
+                .setCustomId('speedtest_srv_next')
+                .setLabel('▶')
+                .setStyle(ButtonStyle.Primary)
+                .setDisabled(disabled || safePage >= totalPages - 1)
+        );
+    }
+
+    return row.components.length > 0 ? row : null;
 }
 
 /**
  * Runs official Ookla speedtest with streaming JSON progress.
- * Throttles live UI updates to prevent hitting Discord rate limits (which previously caused huge delays).
+ * Throttles live UI updates to prevent hitting Discord rate limits.
  */
 function runStreamSpeedtest(serverId = null, onProgress = () => {}) {
     return new Promise((resolve) => {
@@ -140,7 +249,7 @@ function runStreamSpeedtest(serverId = null, onProgress = () => {}) {
         }
 
         const child = spawn(SPEEDTEST_BIN, args);
-        let isp = 'Viettel Group';
+        let isp = 'Unknown';
         let server = 'Auto';
         let ping = '...';
         let download = '...';
@@ -232,25 +341,26 @@ module.exports = {
     name: 'speedtest',
     aliases: ['speed', 'st'],
     category: 'Utility',
-    description: 'tests host speed',
+    description: 'tests the speed of the host',
     data: new SlashCommandBuilder()
         .setName('speedtest')
-        .setDescription('tests host speed')
+        .setDescription('tests the speed of the host')
         .addStringOption(opt =>
             opt.setName('server')
-                .setDescription('optional server ID to test directly (ex: 9903, 17757)')
+                .setDescription('optional server ID to test directly')
                 .setRequired(false)
         ),
+
+    getAvailableServers,
+    getTotalServerPages,
+    createServerSelectRow,
+    createServerNavRow,
 
     run: async (client, messageOrInteraction, args) => {
         const isInteraction = messageOrInteraction.isChatInputCommand?.() || messageOrInteraction.isCommand?.();
         const author = isInteraction ? messageOrInteraction.user : messageOrInteraction.author;
         const ephemeral = isInteraction ? isEphemeral(author.id) : false;
 
-        // Fetch nearby servers in Vietnam (from cache)
-        const servers = getNearbyServers();
-
-        // Check if user passed a server argument directly (e.g. `f speedtest 9903` or `/speedtest server:9903`)
         let directServer = null;
         if (isInteraction) {
             directServer = messageOrInteraction.options.getString('server')?.trim();
@@ -258,11 +368,32 @@ module.exports = {
             directServer = args[0].trim();
         }
 
+        // Defer early if server cache isn't warm or has expired so Discord 3s interaction deadline isn't exceeded
+        const cacheFresh = cachedServers && cachedServers.length > 0 && (Date.now() - lastCacheTime < CACHE_TTL_MS);
+        let interactionDeferred = false;
+        if (isInteraction && !cacheFresh) {
+            await messageOrInteraction.deferReply({ ephemeral });
+            interactionDeferred = true;
+        }
+
+        const servers = await getAvailableServers();
+        const totalPages = getTotalServerPages(servers);
+
+        const buildMenuComponents = (page, selectedId = null, disabled = false, includeStart = true) => {
+            const rows = [];
+            const navRow = createServerNavRow(page, totalPages, disabled, includeStart);
+            const selectRow = createServerSelectRow(servers, page, selectedId, disabled);
+            if (navRow) rows.push(navRow);
+            if (selectRow) rows.push(selectRow);
+            if (ephemeral && isInteraction) rows.push(createShareRow());
+            return rows;
+        };
+
         // Shared function to run test and update UI
-        const startTesting = async (targetServerId, interactionToAcknowledge = null, replyHandle = null) => {
+        const startTesting = async (targetServerId, interactionToAcknowledge = null, replyHandle = null, currentPage = 0) => {
             const serverObj = servers.find(s => s.id === targetServerId);
             const serverName = targetServerId === 'auto' || !targetServerId
-                ? 'Auto (Best Server in VN)'
+                ? 'Auto (Best Server)'
                 : (serverObj ? `${serverObj.name} (${serverObj.location})` : targetServerId);
 
             const liveEmbed = new EmbedBuilder()
@@ -280,6 +411,8 @@ module.exports = {
                 } else {
                     await replyHandle.edit({ embeds: [liveEmbed], components: [] });
                 }
+            } else if (interactionDeferred) {
+                replyHandle = await messageOrInteraction.editReply({ embeds: [liveEmbed], components: [] });
             } else {
                 if (isInteraction) {
                     replyHandle = await messageOrInteraction.reply({
@@ -292,11 +425,9 @@ module.exports = {
                 }
             }
 
-            // Concurrency guard for Discord message edits to avoid queue backlog
             let isEditing = false;
-
             const updateUI = async (data) => {
-                if (isEditing) return; // Drop frame if previous edit still sending
+                if (isEditing) return;
                 isEditing = true;
 
                 let desc = '';
@@ -335,7 +466,7 @@ module.exports = {
                     { name: 'Server:', value: result.server, inline: false }
                 )
                 .setFooter({
-                    text: `speedtest (Ookla) • ${moment().format('HH:mm:ss')}`,
+                    text: `speedtest (Ookla) • ${servers.length} servers loaded • ${moment().format('HH:mm:ss')}`,
                     iconURL: author.displayAvatarURL ? author.displayAvatarURL({ dynamic: true }) : null,
                 })
                 .setTimestamp();
@@ -344,35 +475,60 @@ module.exports = {
                 finalEmbed.setImage(result.shareUrl);
             }
 
-            const components = [];
-            const selectRow = createServerSelectRow(servers, targetServerId);
-            if (selectRow) components.push(selectRow);
-
-            if (ephemeral && isInteraction) {
-                components.push(createShareRow());
-            }
+            let viewPage = currentPage;
+            const finalComponents = buildMenuComponents(viewPage, targetServerId, false, false);
 
             let finalMessage;
             if (isInteraction) {
-                finalMessage = await messageOrInteraction.editReply({ embeds: [finalEmbed], components });
+                finalMessage = await messageOrInteraction.editReply({ embeds: [finalEmbed], components: finalComponents });
             } else if (replyHandle) {
-                finalMessage = await replyHandle.edit({ embeds: [finalEmbed], components });
+                finalMessage = await replyHandle.edit({ embeds: [finalEmbed], components: finalComponents });
             }
 
-            // Allow re-testing with a different server from the final result menu
             const targetMessage = finalMessage || replyHandle;
             if (targetMessage && targetMessage.createMessageComponentCollector) {
                 const retestCollector = targetMessage.createMessageComponentCollector({
-                    componentType: ComponentType.StringSelect,
-                    time: 90000,
+                    time: 120000,
                 });
 
-                retestCollector.on('collect', async (selectInt) => {
-                    if (selectInt.user.id !== author.id) {
-                        return selectInt.reply({ content: 'this menu is not for you!', ephemeral: true });
+                retestCollector.on('collect', async (compInt) => {
+                    if (compInt.customId === 'send_to_channel' || compInt.customId === 'sent_to_channel_done') {
+                        return;
                     }
-                    const chosen = selectInt.values[0];
-                    await startTesting(chosen, selectInt, replyHandle);
+                    if (compInt.user.id !== author.id) {
+                        return compInt.reply({ content: 'this menu is not for you!', ephemeral: true });
+                    }
+
+                    if (compInt.customId === 'speedtest_srv_prev' || compInt.customId === 'speedtest_srv_next') {
+                        if (compInt.customId === 'speedtest_srv_prev' && viewPage > 0) {
+                            viewPage--;
+                        } else if (compInt.customId === 'speedtest_srv_next' && viewPage < totalPages - 1) {
+                            viewPage++;
+                        }
+                        return compInt.update({
+                            embeds: [finalEmbed],
+                            components: buildMenuComponents(viewPage, targetServerId, false, false),
+                        });
+                    }
+
+                    if (compInt.isStringSelectMenu() && compInt.customId === 'speedtest_select_server') {
+                        retestCollector.stop('retest');
+                        const chosen = compInt.values[0];
+                        await startTesting(chosen, compInt, replyHandle, viewPage);
+                    }
+                });
+
+                retestCollector.on('end', async (_, reason) => {
+                    if (reason !== 'retest') {
+                        try {
+                            const disabledComponents = buildMenuComponents(viewPage, targetServerId, true, false);
+                            if (isInteraction) {
+                                await messageOrInteraction.editReply({ embeds: [finalEmbed], components: disabledComponents }).catch(() => {});
+                            } else if (replyHandle) {
+                                await replyHandle.edit({ embeds: [finalEmbed], components: disabledComponents }).catch(() => {});
+                            }
+                        } catch {}
+                    }
                 });
             }
         };
@@ -383,49 +539,47 @@ module.exports = {
         }
 
         // Otherwise: Show server selection menu FIRST
-        const initialEmbed = new EmbedBuilder()
+        let menuPage = 0;
+        const buildInitialEmbed = () => new EmbedBuilder()
             .setColor("#ddbec3")
             .setTitle('🚀 Speedtest Host')
             .setDescription(
-                'chọn server bên dưới để bắt đầu speedtest (hoặc bấm **Start** để tự động chọn server tốt nhất):'
+                `chọn server bên dưới để bắt đầu speedtest (tổng cộng **${servers.length}** servers, hoặc bấm **Start** để tự động chọn server tốt nhất):`
             )
-            .setFooter({ text: `Requested by ${author.username}` })
+            .setFooter({ text: `Requested by ${author.username} • Trang ${menuPage + 1}/${totalPages}` })
             .setTimestamp();
 
-        const initialComponents = [];
-        const btnRow = createStartButtonRow();
-        const selectRow = createServerSelectRow(servers);
-
-        if (btnRow) initialComponents.push(btnRow);
-        if (selectRow) initialComponents.push(selectRow);
-        if (ephemeral && isInteraction) {
-            initialComponents.push(createShareRow());
-        }
+        const initialComponents = buildMenuComponents(menuPage, null, false, true);
 
         let menuMessage;
         if (isInteraction) {
-            menuMessage = await messageOrInteraction.reply({
-                embeds: [initialEmbed],
-                components: initialComponents,
-                ephemeral,
-                fetchReply: true,
-            });
+            if (interactionDeferred) {
+                menuMessage = await messageOrInteraction.editReply({
+                    embeds: [buildInitialEmbed()],
+                    components: initialComponents,
+                });
+            } else {
+                menuMessage = await messageOrInteraction.reply({
+                    embeds: [buildInitialEmbed()],
+                    components: initialComponents,
+                    ephemeral,
+                    fetchReply: true,
+                });
+            }
         } else {
             menuMessage = await messageOrInteraction.reply({
-                embeds: [initialEmbed],
+                embeds: [buildInitialEmbed()],
                 components: initialComponents,
             });
         }
 
-        // Component collector to wait for user to pick a server or click Start
         const menuCollector = menuMessage.createMessageComponentCollector({
-            time: 60000,
+            time: 90000,
         });
 
         let testStarted = false;
 
         menuCollector.on('collect', async (componentInt) => {
-            // Ignore global send_to_channel button (handled by main.js)
             if (componentInt.customId === 'send_to_channel' || componentInt.customId === 'sent_to_channel_done') {
                 return;
             }
@@ -434,17 +588,29 @@ module.exports = {
                 return componentInt.reply({ content: 'this menu is not for you!', ephemeral: true });
             }
 
-            testStarted = true;
-            menuCollector.stop('started');
-
-            let chosenServer = 'auto';
-            if (componentInt.isStringSelectMenu()) {
-                chosenServer = componentInt.values[0];
-            } else if (componentInt.isButton() && componentInt.customId === 'speedtest_start_auto') {
-                chosenServer = 'auto';
+            if (componentInt.customId === 'speedtest_srv_prev' || componentInt.customId === 'speedtest_srv_next') {
+                if (componentInt.customId === 'speedtest_srv_prev' && menuPage > 0) {
+                    menuPage--;
+                } else if (componentInt.customId === 'speedtest_srv_next' && menuPage < totalPages - 1) {
+                    menuPage++;
+                }
+                return componentInt.update({
+                    embeds: [buildInitialEmbed()],
+                    components: buildMenuComponents(menuPage, null, false, true),
+                });
             }
 
-            await startTesting(chosenServer, componentInt, menuMessage);
+            if (componentInt.customId === 'speedtest_start_auto') {
+                testStarted = true;
+                menuCollector.stop('started');
+                return await startTesting('auto', componentInt, menuMessage, menuPage);
+            }
+
+            if (componentInt.isStringSelectMenu() && componentInt.customId === 'speedtest_select_server') {
+                testStarted = true;
+                menuCollector.stop('started');
+                return await startTesting(componentInt.values[0], componentInt, menuMessage, menuPage);
+            }
         });
 
         menuCollector.on('end', async (_, reason) => {
