@@ -8,12 +8,35 @@ const {
     ComponentType,
 } = require('discord.js');
 const { spawn, execSync } = require('child_process');
+const fs = require('fs');
 const path = require('path');
 const moment = require('moment');
 const { isEphemeral } = require('../../utils/settingsManager');
 const { createShareRow } = require('../../utils/sendHelper');
 
-const SPEEDTEST_BIN = path.resolve(__dirname, '../../bin/speedtest');
+function resolveSpeedtestBin() {
+    const binDir = path.resolve(__dirname, '../../bin');
+    let candidate = null;
+
+    if (process.platform === 'darwin') {
+        candidate = path.join(binDir, 'speedtest');
+    } else if (process.platform === 'linux') {
+        candidate = process.arch === 'arm64'
+            ? path.join(binDir, 'speedtest-linux-arm64')
+            : path.join(binDir, 'speedtest-linux-x64');
+    }
+
+    if (candidate && fs.existsSync(candidate)) {
+        try {
+            fs.chmodSync(candidate, 0o755);
+        } catch {}
+        return candidate;
+    }
+
+    return 'speedtest';
+}
+
+const SPEEDTEST_BIN = resolveSpeedtestBin();
 
 // In-memory cache for nearby servers to avoid running blocking execSync repeatedly
 let cachedServers = null;
