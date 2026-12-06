@@ -5,11 +5,57 @@ const {
 } = require('../../utils/triggerManager');
 const { isOwner, isCommandDisabled } = require('../../utils/adminManager');
 const { extractDurationFromText } = require('../../utils/timeParser');
+const { extractDiscordImageCandidates } = require('../../utils/mediaHelper');
+
+const LEADING_WAKE_RE = /^(?:(?:ê|e|này|nay|alo|hey|yo)\s+(?:bot|fuko|lunakin)(?:\s+(?:ơi|oi|à|a|nhé|nhe|nha))?)(?:[\s,!?.:~-]+|$)([\s\S]*)$/iu;
+const LEADING_SUMMARIZE_RE = /^(?:(?:(?:hãy|hay|làm\s*ơn|lam\s*on|vào|vao|giúp|giup|hộ|ho|cho)(?:\s+(?:tao|tớ|to|mình|minh|em|anh|chị|bạn|t|m))?|đọc\s*(?:rồi|roi|và|va)?|doc\s*(?:roi|va)?)\s+)*(?:tóm\s*tắt|tom\s*tat|tóm\s*gọn|tom\s*gon|tldr|tl;dr|summarize|summary)(?:[\s,!?.:]|$)/iu;
+const SUMMARY_KEYWORD_RE = /(?:tóm\s*tắt|tom\s*tat|tóm\s*gọn|tom\s*gon|tldr|tl;dr|summarize|summary)/iu;
+const CHAT_OR_TIME_CUE_RE = /(?:chat|kênh|kenh|channel|tin\s*nhắn|tin\s*nhan|vừa\s*rồi|vua\s*roi|nãy\s*giờ|nay\s*gio|gần\s*đây|gan\s*day|tiếng|tieng|phút|phut|giờ|gio)/iu;
+
+/**
+ * Classifies natural wake messages ("ê bot ...", "@bot ...") strictly when they start at the beginning of the message.
+ * Mid-sentence or trailing mentions never trigger either summarize or AI.
+ * @param {string} content
+ * @param {string|null} [botUserId]
+ * @returns {{ route: 'summarize'|'ai', remainder?: string, prompt?: string }|null}
+ */
+function parseBotWakeMessage(content, botUserId = null) {
+    const trimmed = String(content || '').trim();
+    if (!trimmed) return null;
+
+    let wakeMatch = null;
+    if (botUserId) {
+        const escapedId = String(botUserId).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const leadingMentionRe = new RegExp(`^<@!?${escapedId}>(?:[\\s,!?.:~-]+|$)([\\s\\S]*)$`);
+        wakeMatch = trimmed.match(leadingMentionRe);
+    }
+
+    if (!wakeMatch) {
+        wakeMatch = trimmed.match(LEADING_WAKE_RE);
+    }
+
+    if (!wakeMatch) {
+        return null;
+    }
+
+    const remainder = (wakeMatch[1] || '').replace(/^[\s,!?.:~-]+/, '').trim();
+    if (!remainder) return null;
+
+    if (
+        LEADING_SUMMARIZE_RE.test(remainder) ||
+        (SUMMARY_KEYWORD_RE.test(remainder) && CHAT_OR_TIME_CUE_RE.test(remainder))
+    ) {
+        return { route: 'summarize', remainder };
+    }
+
+    return { route: 'ai', prompt: remainder };
+}
 
 module.exports = {
     name: 'cmdswithoutprfx',
     category: 'Special',
     description: 'all the commands without prefix',
+    parseBotWakeMessage,
     run: async (client, message, args, ms, afks) => {
         if (!message || !message.content) return;
 
@@ -106,51 +152,86 @@ module.exports = {
             if (unlockCmd) return unlockCmd.run(client, message, args);
         }
 
-        // 6. Special Trigger: Natural AI Chat Summarize (e.g. "ê bot tóm tắt chat", "ê bot tóm tắt 3 tiếng vừa rồi")
-        if (isTriggerEnabled('summarize_natural')) {
-            const mentionsBot = client.user && message.mentions?.users?.has(client.user.id);
-            const addressesBot = /(?:^|[\s,])(?:(?:ê|e|này|nay|alo|hey|yo|ơi|oi)\s+)?(?:bot|fuko|lunakin)(?:[\s,!?.:]|$)/iu.test(lowerContent);
-            const wantsSummary = /(?:tóm\s*tắt|tom\s*tat|tóm\s*gọn|tom\s*gon|tldr|tl;dr|summarize|summary)/iu.test(lowerContent);
+        // 6. Special Trigger: Natural Wake Routing ("ê bot tóm tắt ..." vs "ê bot <question>")
+        const wakeIntent = parseBotWakeMessage(message.content, client.user?.id);
 
-            if ((mentionsBot || addressesBot) && wantsSummary) {
-                if (isCommandDisabled('summarize')) {
-                    return message.reply('command `summarize` is currently disabled.').catch(() => {});
+        if (wakeIntent?.route === 'summarize') {
+            if (!isTriggerEnabled('summarize_natural')) return;
+            if (isCommandDisabled('summarize')) {
+                return message.reply('command `summarize` is currently disabled.').catch(() => {});
+            }
+
+            const summarizeCmd = client.commands.get('summarize');
+            if (summarizeCmd && typeof summarizeCmd.executeSummarize === 'function') {
+                const targetText = wakeIntent.remainder || message.content;
+                const targetLower = targetText.toLowerCase();
+                const extracted = extractDurationFromText(targetLower);
+                let messageCount = null;
+                if (!extracted) {
+                    const countMatch = targetLower.match(/(\d+)\s*(?:tin\s*nhắn|tin\s*nhan|tin|messages?|msgs?)(?![a-zA-Z\p{L}])/iu);
+                    if (countMatch) {
+                        messageCount = parseInt(countMatch[1], 10);
+                    }
                 }
 
-                const summarizeCmd = client.commands.get('summarize');
-                if (summarizeCmd && typeof summarizeCmd.executeSummarize === 'function') {
-                    const extracted = extractDurationFromText(lowerContent);
-                    let messageCount = null;
-                    if (!extracted) {
-                        const countMatch = lowerContent.match(/(\d+)\s*(?:tin\s*nhắn|tin\s*nhan|tin|messages?|msgs?)(?![a-zA-Z\p{L}])/iu);
-                        if (countMatch) {
-                            messageCount = parseInt(countMatch[1], 10);
-                        }
+                const targetUser = message.mentions?.users?.find(u => !client.user || u.id !== client.user.id) || null;
+
+                let focus = null;
+                const focusMatch = targetText.match(/(?:về|ve|xem)\s+(.+)$/iu);
+                if (focusMatch) {
+                    const candidateFocus = focusMatch[1].replace(/[.,!?;:~]+$/g, '').trim();
+                    if (
+                        candidateFocus &&
+                        !/^(?:vừa\s*rồi|vua\s*roi|gần\s*đây|gan\s*day|vừa\s*qua|vua\s*qua|trước\s*đó|truoc\s*do|chat|lại|lai|đi|di|nào|nao|với|voi)$/iu.test(candidateFocus)
+                    ) {
+                        focus = candidateFocus;
                     }
-
-                    const targetUser = message.mentions?.users?.find(u => !client.user || u.id !== client.user.id) || null;
-
-                    let focus = null;
-                    const focusMatch = message.content.match(/(?:về|ve|xem)\s+(.+)$/iu);
-                    if (focusMatch) {
-                        const candidateFocus = focusMatch[1].replace(/[.,!?;:~]+$/g, '').trim();
-                        if (
-                            candidateFocus &&
-                            !/^(?:vừa\s*rồi|vua\s*roi|gần\s*đây|gan\s*day|vừa\s*qua|vua\s*qua|trước\s*đó|truoc\s*do|chat|lại|lai|đi|di|nào|nao|với|voi)$/iu.test(candidateFocus)
-                        ) {
-                            focus = candidateFocus;
-                        }
-                    }
-
-                    return summarizeCmd.executeSummarize(client, message, {
-                        durationMs: extracted?.durationMs || null,
-                        messageCount,
-                        focus,
-                        targetUser,
-                        targetChannel: message.channel,
-                        excludeMessageId: message.id,
-                    });
                 }
+
+                return summarizeCmd.executeSummarize(client, message, {
+                    durationMs: extracted?.durationMs || null,
+                    messageCount,
+                    focus,
+                    targetUser,
+                    targetChannel: message.channel,
+                    excludeMessageId: message.id,
+                });
+            }
+        }
+
+        if (wakeIntent?.route === 'ai') {
+            if (!isTriggerEnabled('ai_natural')) return;
+            if (isCommandDisabled('ai')) {
+                return message.reply('command `ai` is currently disabled.').catch(() => {});
+            }
+
+            const aiCmd = client.commands.get('ai');
+            if (aiCmd && typeof aiCmd.executeAi === 'function') {
+                const refMsg = message.reference?.messageId
+                    ? await message.fetchReference?.().catch(() => null)
+                    : null;
+
+                let replyContext = null;
+                if (refMsg) {
+                    const refText = (refMsg.cleanContent || refMsg.content || '').trim();
+                    if (refText) {
+                        replyContext = {
+                            author: refMsg.member?.displayName || refMsg.author?.globalName || refMsg.author?.username || 'unknown',
+                            content: refText.slice(0, 600),
+                        };
+                    }
+                }
+
+                let imageCandidates = extractDiscordImageCandidates(message).imageCandidates;
+                if (imageCandidates.length === 0 && refMsg) {
+                    imageCandidates = extractDiscordImageCandidates(refMsg).imageCandidates;
+                }
+
+                return aiCmd.executeAi(client, message, {
+                    prompt: wakeIntent.prompt,
+                    replyContext,
+                    imageCandidates,
+                });
             }
         }
 

@@ -50,6 +50,14 @@ const BUILTIN_TRIGGERS = [
         isBuiltin: true,
     },
     {
+        name: 'ai_natural',
+        phrases: ['ê bot <question>'],
+        response: '[ask ai without prefix]',
+        specialAction: 'ai_natural',
+        enabled: true,
+        isBuiltin: true,
+    },
+    {
         name: 'luong_giac',
         phrases: ['djt me luong giac', 'dmlg', 'dm luong giac', 'đjt mẹ lượng giác', 'đm lượng giác'],
         response: '[runs luonggiac cmd]',

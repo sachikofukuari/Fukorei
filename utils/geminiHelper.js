@@ -26,15 +26,60 @@ function isTransientUnavailable(err) {
 }
 
 /**
- * Sends a prompt to Gemini using fast failover and per-model transient cooldowns.
+ * Builds multimodal input payloads for Interactions API and generateContent fallback.
+ * Keeps plain string format when no images are attached.
+ */
+function buildGeminiInputs(prompt, images = []) {
+    const validImages = Array.isArray(images)
+        ? images.filter(img => img?.data && img?.mimeType)
+        : [];
+
+    if (validImages.length === 0) {
+        return {
+            interactionInput: prompt,
+            generateContentInput: prompt,
+        };
+    }
+
+    const interactionInput = [{ type: 'text', text: prompt }];
+    const parts = [{ text: prompt }];
+
+    for (const img of validImages) {
+        if (img.label) {
+            interactionInput.push({ type: 'text', text: img.label });
+            parts.push({ text: img.label });
+        }
+        interactionInput.push({
+            type: 'image',
+            data: img.data,
+            mime_type: img.mimeType,
+            ...(img.resolution ? { resolution: img.resolution } : {}),
+        });
+        parts.push({
+            inlineData: {
+                data: img.data,
+                mimeType: img.mimeType,
+            },
+        });
+    }
+
+    return {
+        interactionInput,
+        generateContentInput: [{ role: 'user', parts }],
+    };
+}
+
+/**
+ * Sends a prompt (and optional images) to Gemini using fast failover and per-model transient cooldowns.
  * @param {object} options
  * @param {string} options.prompt
  * @param {string} [options.systemInstruction]
  * @param {string[]} [options.models]
  * @param {number} [options.timeoutMs]
+ * @param {Array<{ data: string, mimeType: string, label?: string, resolution?: string }>} [options.images]
  * @returns {Promise<{ answer: string|null, usedModel: string|null }>}
  */
-async function askGemini({ prompt, systemInstruction, models, timeoutMs = MODEL_TIMEOUT_MS }) {
+async function askGemini({ prompt, systemInstruction, models, timeoutMs = MODEL_TIMEOUT_MS, images = [] }) {
     const geminiKey = process.env.GEMINI_API_KEY;
     if (!geminiKey) {
         return { answer: null, usedModel: null };
@@ -62,13 +107,14 @@ async function askGemini({ prompt, systemInstruction, models, timeoutMs = MODEL_
         const now = Date.now();
         const readyModels = allModels.filter(m => (modelCooldowns.get(m) || 0) <= now);
         const modelsToTry = readyModels.length > 0 ? readyModels : allModels;
+        const { interactionInput, generateContentInput } = buildGeminiInputs(prompt, images);
 
         for (const model of modelsToTry) {
             try {
                 const interaction = await ai.interactions.create(
                     {
                         model,
-                        input: prompt,
+                        input: interactionInput,
                         ...(systemInstruction ? { system_instruction: systemInstruction } : {}),
                     },
                     {
@@ -94,7 +140,7 @@ async function askGemini({ prompt, systemInstruction, models, timeoutMs = MODEL_
                 try {
                     const res = await ai.models.generateContent({
                         model,
-                        contents: prompt,
+                        contents: generateContentInput,
                         ...(systemInstruction ? { config: { systemInstruction } } : {}),
                     });
                     if (res?.text) {
