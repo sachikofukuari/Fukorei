@@ -6,11 +6,66 @@ const {
 const { isOwner, isCommandDisabled } = require('../../utils/adminManager');
 const { extractDurationFromText } = require('../../utils/timeParser');
 const { extractDiscordImageCandidates } = require('../../utils/mediaHelper');
+const { getThreadByMessageId } = require('../../utils/aiMemoryManager');
 
 const LEADING_WAKE_RE = /^(?:(?:ê|e|này|nay|alo|hey|yo)\s+(?:bot|fuko|lunakin)(?:\s+(?:ơi|oi|à|a|nhé|nhe|nha))?)(?:[\s,!?.:~-]+|$)([\s\S]*)$/iu;
 const LEADING_SUMMARIZE_RE = /^(?:(?:(?:hãy|hay|làm\s*ơn|lam\s*on|vào|vao|giúp|giup|hộ|ho|cho)(?:\s+(?:tao|tớ|to|mình|minh|em|anh|chị|bạn|t|m))?|đọc\s*(?:rồi|roi|và|va)?|doc\s*(?:roi|va)?)\s+)*(?:tóm\s*tắt|tom\s*tat|tóm\s*gọn|tom\s*gon|tldr|tl;dr|summarize|summary)(?:[\s,!?.:]|$)/iu;
 const SUMMARY_KEYWORD_RE = /(?:tóm\s*tắt|tom\s*tat|tóm\s*gọn|tom\s*gon|tldr|tl;dr|summarize|summary)/iu;
 const CHAT_OR_TIME_CUE_RE = /(?:chat|kênh|kenh|channel|tin\s*nhắn|tin\s*nhan|vừa\s*rồi|vua\s*roi|nãy\s*giờ|nay\s*gio|gần\s*đây|gan\s*day|tiếng|tieng|phút|phut|giờ|gio)/iu;
+const TRIVIAL_LAUGH_OR_REACT_RE = /^(?:(?:ha)+h?|(?:he)+h?|(?:hi)+h?|(?:ja)+j?|k{2,}|l+o+l+|l+m+a+o+|l+m+f+a+o+|ok+|oke+|okay+|ừ+m?|uh+m?|ờ+|à+|ồ+|bruh|vcl|vl|vãi|vai|hay|nice|cool|real|chuẩn|chuan|gg|rip|wtf|wth|omg|ủa|ua|hả|ha|thôi|thoi|kệ|ke|cc|dm|đm)$/iu;
+
+const BARE_WAKE_ONLY_RE = /^(?:(?:ê|e|này|nay|alo|hey|yo)\s+(?:bot|fuko|lunakin)(?:\s+(?:ơi|oi|à|a|nhé|nhe|nha))?)$/iu;
+
+/**
+ * Checks whether a reply is just a reaction/emoji/laugh/mention/punctuation so the bot won't spam AI on it.
+ * @param {string} content
+ * @param {boolean} [hasImages=false]
+ * @returns {boolean}
+ */
+function isTrivialReactionMessage(content, hasImages = false) {
+    if (hasImages) return false;
+    const raw = String(content || '').trim();
+    if (!raw) return true;
+
+    const stripped = raw
+        .replace(/<@!?\d+>/g, ' ')
+        .replace(/<a?:[a-zA-Z0-9_]+:\d+>/g, ' ')
+        .replace(/[\p{Extended_Pictographic}\uFE0F\u200D]/gu, ' ')
+        .replace(/(?:^|\s)(?:[:;=8xX]-?[)D(PpOo3/\\*|vV]+|\^\^|\._\.|-_-|t_t|>_<|<3)(?=\s|$)/gi, ' ')
+        .replace(/[\s.,!?;:~`"'()\[\]{}<>+\-_=*/\\|]+/g, ' ')
+        .trim();
+
+    if (!stripped) return true;
+    if (BARE_WAKE_ONLY_RE.test(stripped)) return true;
+    return TRIVIAL_LAUGH_OR_REACT_RE.test(stripped);
+}
+
+/**
+ * Checks whether a Discord reply message should continue an existing AI conversation thread:
+ * requires Reply ping ON (`mentions.users` includes bot), no third-party mentions, and non-trivial content.
+ * @param {import('discord.js').Message} message
+ * @param {string|null} botUserId
+ * @param {boolean} [hasImages=false]
+ * @returns {boolean}
+ */
+function shouldContinueAiReply(message, botUserId, hasImages = false) {
+    if (!message || !botUserId || !message.reference?.messageId) return false;
+
+    const mentionedUsers = message.mentions?.users;
+    if (!mentionedUsers || !mentionedUsers.has(botUserId)) return false;
+
+    for (const user of mentionedUsers.values()) {
+        if (user?.id && user.id !== botUserId) {
+            return false;
+        }
+    }
+
+    if (isTrivialReactionMessage(message.content, hasImages)) {
+        return false;
+    }
+
+    return true;
+}
 
 /**
  * Classifies natural wake messages ("ê bot ...", "@bot ...") strictly when they start at the beginning of the message.
@@ -56,10 +111,13 @@ module.exports = {
     category: 'Special',
     description: 'all the commands without prefix',
     parseBotWakeMessage,
+    isTrivialReactionMessage,
+    shouldContinueAiReply,
     run: async (client, message, args, ms, afks) => {
-        if (!message || !message.content) return;
+        if (!message || (!message.content && !(message.attachments?.size > 0))) return;
 
-        const lowerContent = message.content.toLowerCase().trim();
+        const rawContent = message.content || '';
+        const lowerContent = rawContent.toLowerCase().trim();
         // Strip common surrounding punctuation (e.g. "tao át!", "unikey?", "dmlg.")
         const cleanContent = lowerContent.replace(/^[\s.,!?:;~]+|[\s.,!?:;~]+$/g, '');
         const senderIsOwner = isOwner(message.author?.id);
@@ -111,18 +169,18 @@ module.exports = {
         }
 
         // 3. Special Trigger: Owner Timeout Command
-        if (isTriggerEnabled('timeout_bo') && lowerContent.startsWith("khóa miệng thằng này cho bố")) {
+        if (isTriggerEnabled('timeout_me') && lowerContent.startsWith("khóa miệng thằng này cho mẹ")) {
             if (!senderIsOwner) {
-                return message.reply('chỉ bố tao mới được ra lệnh cho tao nhé thằng ngu!');
+                return message.reply('chỉ mẹ tao mới được ra lệnh cho tao nhé thằng ngu!');
             }
 
             const targetUser = message.mentions?.members?.first();
             if (!targetUser) {
-                return message.reply('nhớ ping thằng bố muốn mute =))');
+                return message.reply('nhớ ping thằng mẹ muốn mute =))');
             }
 
             try {
-                await targetUser.timeout(ms('5m'), 'Theo lệnh của bố');
+                await targetUser.timeout(ms('5m'), 'Theo lệnh của mẹ');
                 return message.reply(`con đã timeout ${targetUser} trong 5 phút ạ!`);
             } catch (err) {
                 console.error('Timeout error:', err);
@@ -141,19 +199,19 @@ module.exports = {
         }
 
         // 5. Special Triggers: Lock / Unlock without prefix
-        if (isTriggerEnabled('lock_channel') && lowerContent.startsWith("khóa kênh này hộ bố")) {
+        if (isTriggerEnabled('lock_channel') && lowerContent.startsWith("khóa kênh này hộ mẹ")) {
             if (isCommandDisabled('lock')) return;
             const lockCmd = client.commands.get('lock');
             if (lockCmd) return lockCmd.run(client, message, args);
         }
-        if (isTriggerEnabled('unlock_channel') && lowerContent.startsWith("mở kênh này hộ bố")) {
+        if (isTriggerEnabled('unlock_channel') && lowerContent.startsWith("mở kênh này hộ mẹ")) {
             if (isCommandDisabled('unlock')) return;
             const unlockCmd = client.commands.get('unlock');
             if (unlockCmd) return unlockCmd.run(client, message, args);
         }
 
         // 6. Special Trigger: Natural Wake Routing ("ê bot tóm tắt ..." vs "ê bot <question>")
-        const wakeIntent = parseBotWakeMessage(message.content, client.user?.id);
+        const wakeIntent = parseBotWakeMessage(rawContent, client.user?.id);
 
         if (wakeIntent?.route === 'summarize') {
             if (!isTriggerEnabled('summarize_natural')) return;
@@ -163,7 +221,7 @@ module.exports = {
 
             const summarizeCmd = client.commands.get('summarize');
             if (summarizeCmd && typeof summarizeCmd.executeSummarize === 'function') {
-                const targetText = wakeIntent.remainder || message.content;
+                const targetText = wakeIntent.remainder || rawContent;
                 const targetLower = targetText.toLowerCase();
                 const extracted = extractDurationFromText(targetLower);
                 let messageCount = null;
@@ -207,31 +265,58 @@ module.exports = {
 
             const aiCmd = client.commands.get('ai');
             if (aiCmd && typeof aiCmd.executeAi === 'function') {
-                const refMsg = message.reference?.messageId
-                    ? await message.fetchReference?.().catch(() => null)
-                    : null;
-
+                const imageCandidates = extractDiscordImageCandidates(message).imageCandidates;
+                let thread = null;
                 let replyContext = null;
-                if (refMsg) {
-                    const refText = (refMsg.cleanContent || refMsg.content || '').trim();
-                    if (refText) {
-                        replyContext = {
-                            author: refMsg.member?.displayName || refMsg.author?.globalName || refMsg.author?.username || 'unknown',
-                            content: refText.slice(0, 600),
-                        };
-                    }
-                }
 
-                let imageCandidates = extractDiscordImageCandidates(message).imageCandidates;
-                if (imageCandidates.length === 0 && refMsg) {
-                    imageCandidates = extractDiscordImageCandidates(refMsg).imageCandidates;
+                if (message.reference?.messageId) {
+                    thread = await getThreadByMessageId(message.reference.messageId);
+                    if (!thread) {
+                        const refMsg = await message.fetchReference?.().catch(() => null);
+                        if (refMsg) {
+                            const refText = (refMsg.cleanContent || refMsg.content || '').trim();
+                            if (refText) {
+                                replyContext = {
+                                    author: refMsg.member?.displayName || refMsg.author?.globalName || refMsg.author?.username || 'unknown',
+                                    content: refText.slice(0, 600),
+                                };
+                            }
+                            if (imageCandidates.length === 0) {
+                                imageCandidates.push(...extractDiscordImageCandidates(refMsg).imageCandidates);
+                            }
+                        }
+                    }
                 }
 
                 return aiCmd.executeAi(client, message, {
                     prompt: wakeIntent.prompt,
                     replyContext,
                     imageCandidates,
+                    thread,
+                    isFollowUp: Boolean(thread),
                 });
+            }
+        }
+
+        // 6b. Reply Continuity: Continue AI thread when user replies with @ ON to bot AI/summarize message
+        if (!wakeIntent && message.reference?.messageId && client.user?.id) {
+            const imageCandidates = extractDiscordImageCandidates(message).imageCandidates;
+            if (shouldContinueAiReply(message, client.user.id, imageCandidates.length > 0)) {
+                const thread = await getThreadByMessageId(message.reference.messageId);
+                if (thread) {
+                    if (!isTriggerEnabled('ai_natural') || isCommandDisabled('ai')) {
+                        return;
+                    }
+                    const aiCmd = client.commands.get('ai');
+                    if (aiCmd && typeof aiCmd.executeAi === 'function') {
+                        return aiCmd.executeAi(client, message, {
+                            prompt: rawContent.trim() || 'xem ảnh này đi',
+                            imageCandidates,
+                            thread,
+                            isFollowUp: true,
+                        });
+                    }
+                }
             }
         }
 

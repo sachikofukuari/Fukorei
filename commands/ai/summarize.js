@@ -18,6 +18,7 @@ const {
 const { isEphemeral } = require('../../utils/settingsManager');
 const { createShareRow } = require('../../utils/sendHelper');
 const { isOwner } = require('../../utils/adminManager');
+const { saveThreadTurn } = require('../../utils/aiMemoryManager');
 
 const DEFAULT_DURATION_MS = 60 * 60 * 1000; // 1 hour default
 const MIN_DURATION_MS = 60 * 1000; // 1 minute
@@ -411,7 +412,7 @@ async function executeSummarize(client, messageOrInteraction, opts = {}) {
     }));
 
     let usedImagesCount = geminiImages.length;
-    let { answer, usedModel } = await askGemini({
+    let { answer, usedModel, interactionId } = await askGemini({
         prompt: userPrompt,
         systemInstruction: SUMMARIZE_SYSTEM_PROMPT,
         images: geminiImages,
@@ -421,7 +422,7 @@ async function executeSummarize(client, messageOrInteraction, opts = {}) {
     if (!answer && geminiImages.length > 0) {
         console.warn('[summarize] Multimodal Gemini call returned no answer, retrying text-only...');
         usedImagesCount = 0;
-        ({ answer, usedModel } = await askGemini({
+        ({ answer, usedModel, interactionId } = await askGemini({
             prompt: userPrompt,
             systemInstruction: SUMMARIZE_SYSTEM_PROMPT,
         }));
@@ -457,13 +458,35 @@ async function executeSummarize(client, messageOrInteraction, opts = {}) {
         .setTimestamp();
 
     const components = (isInteraction && ephemeral) ? [createShareRow()] : [];
-    return sendResponse(
+    const sentMsg = await sendResponse(
         messageOrInteraction,
         isInteraction,
         deferred,
         { embeds: [embed], components },
         ephemeral
     );
+
+    if (sentMsg?.id && !ephemeral && targetChannel?.id) {
+        saveThreadTurn({
+            botMessageIds: [sentMsg.id],
+            channelId: targetChannel.id,
+            guildId: guild?.id || null,
+            interactionId: interactionId || null,
+            model: usedModel,
+            sourceType: 'summarize',
+            previousTurns: [],
+            userTurn: {
+                authorName: author.username,
+                authorId: author.id,
+                text: `Tóm tắt kênh #${targetChannel.name || 'chat'} (${rangeLabel})${focus ? ` về "${focus}"` : ''}`,
+            },
+            modelTurn: {
+                text: answer,
+            },
+        }).catch(() => {});
+    }
+
+    return sentMsg;
 }
 
 module.exports = {

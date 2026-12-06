@@ -8,10 +8,10 @@ const ManagedTrigger = require('../schema/triggerschema');
 const BUILTIN_TRIGGERS = [
     // --- Special / Dynamic Triggers ---
     {
-        name: 'timeout_bo',
-        phrases: ['khóa miệng thằng này cho bố'],
+        name: 'timeout_me',
+        phrases: ['khóa miệng thằng này cho mẹ'],
         response: '[timeout mentioned user 5m]',
-        specialAction: 'timeout_bo',
+        specialAction: 'timeout_me',
         ownerOnly: true,
         enabled: true,
         isBuiltin: true,
@@ -27,7 +27,7 @@ const BUILTIN_TRIGGERS = [
     },
     {
         name: 'lock_channel',
-        phrases: ['khóa kênh này hộ bố'],
+        phrases: ['khóa kênh này hộ mẹ'],
         response: '[runs lock cmd]',
         specialAction: 'lock_channel',
         enabled: true,
@@ -35,7 +35,7 @@ const BUILTIN_TRIGGERS = [
     },
     {
         name: 'unlock_channel',
-        phrases: ['mở kênh này hộ bố'],
+        phrases: ['mở kênh này hộ mẹ'],
         response: '[runs unlock cmd]',
         specialAction: 'unlock_channel',
         enabled: true,
@@ -393,9 +393,17 @@ async function initTriggers() {
 
     try {
         const docs = await ManagedTrigger.find({});
+        const seenNames = new Set(docs.map(d => normalizeTriggerName(d.name)).filter(Boolean));
+
         for (const doc of docs) {
-            const name = normalizeTriggerName(doc.name);
+            let name = normalizeTriggerName(doc.name);
             if (!name) continue;
+
+            // Migrate legacy built-in 'timeout_bo' -> 'timeout_me' without creating ghost triggers
+            if (name === 'timeout_bo' && doc.isBuiltin) {
+                if (seenNames.has('timeout_me')) continue;
+                name = 'timeout_me';
+            }
 
             if (doc.deleted) {
                 triggerMap.delete(name);
@@ -404,9 +412,14 @@ async function initTriggers() {
 
             const builtin = BUILTIN_BY_NAME.get(name);
             if (builtin) {
+                const legacyReplacedPhrases =
+                    (name === 'timeout_me' && doc.phrases?.length === 1 && doc.phrases[0] === 'khóa miệng thằng này cho bố') ||
+                    (name === 'lock_channel' && doc.phrases?.length === 1 && doc.phrases[0] === 'khóa kênh này hộ bố') ||
+                    (name === 'unlock_channel' && doc.phrases?.length === 1 && doc.phrases[0] === 'mở kênh này hộ bố');
+
                 triggerMap.set(name, {
                     ...builtin,
-                    phrases: (doc.phrases && doc.phrases.length > 0) ? parsePhrases(doc.phrases) : [...builtin.phrases],
+                    phrases: (!legacyReplacedPhrases && doc.phrases && doc.phrases.length > 0) ? parsePhrases(doc.phrases) : [...builtin.phrases],
                     response: doc.response ? doc.response : builtin.response,
                     enabled: doc.enabled,
                     isBuiltin: true,

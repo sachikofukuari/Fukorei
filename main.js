@@ -10,6 +10,7 @@ const { startReminderChecker } = require('./utils/reminderManager');
 const { initTriggers } = require('./utils/triggerManager');
 const { initSettings, isEphemeral } = require('./utils/settingsManager');
 const { initAdminData, isBlacklisted, isCommandDisabled } = require('./utils/adminManager');
+const { initAiMemory } = require('./utils/aiMemoryManager');
 const {
     Client,
     GatewayIntentBits,
@@ -93,6 +94,8 @@ client.on(Events.ClientReady, async () => {
             await initSettings();
             // Load admin data (blacklist & disabled commands) into in-memory cache
             await initAdminData();
+            // Load AI memory caches (threads, user affinity profiles, server vibes)
+            await initAiMemory();
         } catch (err) {
             console.error('❌ Database connection error:', err);
         }

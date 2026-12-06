@@ -26,36 +26,83 @@ function isTransientUnavailable(err) {
 }
 
 /**
- * Builds multimodal input payloads for Interactions API and generateContent fallback.
- * Keeps plain string format when no images are attached.
+ * Builds multimodal & multi-turn input payloads for Interactions API and generateContent fallback.
  */
-function buildGeminiInputs(prompt, images = []) {
+function buildGeminiInputs(prompt, images = [], historyTurns = []) {
     const validImages = Array.isArray(images)
         ? images.filter(img => img?.data && img?.mimeType)
         : [];
+    const validHistory = Array.isArray(historyTurns)
+        ? historyTurns.filter(t => t && t.text)
+        : [];
 
-    if (validImages.length === 0) {
+    // Single-turn fast path
+    if (validHistory.length === 0) {
+        if (validImages.length === 0) {
+            return {
+                interactionInput: prompt,
+                generateContentInput: prompt,
+            };
+        }
+
+        const interactionInput = [{ type: 'text', text: prompt }];
+        const parts = [{ text: prompt }];
+
+        for (const img of validImages) {
+            if (img.label) {
+                interactionInput.push({ type: 'text', text: img.label });
+                parts.push({ text: img.label });
+            }
+            interactionInput.push({
+                type: 'image',
+                data: img.data,
+                mime_type: img.mimeType,
+                ...(img.resolution ? { resolution: img.resolution } : {}),
+            });
+            parts.push({
+                inlineData: {
+                    data: img.data,
+                    mimeType: img.mimeType,
+                },
+            });
+        }
+
         return {
-            interactionInput: prompt,
-            generateContentInput: prompt,
+            interactionInput,
+            generateContentInput: [{ role: 'user', parts }],
         };
     }
 
-    const interactionInput = [{ type: 'text', text: prompt }];
-    const parts = [{ text: prompt }];
+    // Multi-turn replay path (Step[] for Interactions API, Content[] for generateContent)
+    const interactionSteps = [];
+    const generateContents = [];
 
+    for (const turn of validHistory) {
+        const text = String(turn.text);
+        interactionSteps.push({
+            type: turn.role === 'model' ? 'model_output' : 'user_input',
+            content: [{ type: 'text', text }],
+        });
+        generateContents.push({
+            role: turn.role === 'model' ? 'model' : 'user',
+            parts: [{ text }],
+        });
+    }
+
+    const currentContent = [{ type: 'text', text: prompt }];
+    const currentParts = [{ text: prompt }];
     for (const img of validImages) {
         if (img.label) {
-            interactionInput.push({ type: 'text', text: img.label });
-            parts.push({ text: img.label });
+            currentContent.push({ type: 'text', text: img.label });
+            currentParts.push({ text: img.label });
         }
-        interactionInput.push({
+        currentContent.push({
             type: 'image',
             data: img.data,
             mime_type: img.mimeType,
             ...(img.resolution ? { resolution: img.resolution } : {}),
         });
-        parts.push({
+        currentParts.push({
             inlineData: {
                 data: img.data,
                 mimeType: img.mimeType,
@@ -63,26 +110,43 @@ function buildGeminiInputs(prompt, images = []) {
         });
     }
 
+    interactionSteps.push({ type: 'user_input', content: currentContent });
+    generateContents.push({ role: 'user', parts: currentParts });
+
     return {
-        interactionInput,
-        generateContentInput: [{ role: 'user', parts }],
+        interactionInput: interactionSteps,
+        generateContentInput: generateContents,
     };
 }
 
 /**
- * Sends a prompt (and optional images) to Gemini using fast failover and per-model transient cooldowns.
+ * Sends a prompt (with optional images & conversation continuity) to Gemini using fast failover.
  * @param {object} options
  * @param {string} options.prompt
  * @param {string} [options.systemInstruction]
  * @param {string[]} [options.models]
  * @param {number} [options.timeoutMs]
  * @param {Array<{ data: string, mimeType: string, label?: string, resolution?: string }>} [options.images]
- * @returns {Promise<{ answer: string|null, usedModel: string|null }>}
+ * @param {string|null} [options.previousInteractionId]
+ * @param {string|null} [options.preferredModel]
+ * @param {Array<{ role: 'user'|'model', text: string }>} [options.historyTurns]
+ * @param {boolean} [options.store=true]
+ * @returns {Promise<{ answer: string|null, usedModel: string|null, interactionId: string|null }>}
  */
-async function askGemini({ prompt, systemInstruction, models, timeoutMs = MODEL_TIMEOUT_MS, images = [] }) {
+async function askGemini({
+    prompt,
+    systemInstruction,
+    models,
+    timeoutMs = MODEL_TIMEOUT_MS,
+    images = [],
+    previousInteractionId = null,
+    preferredModel = null,
+    historyTurns = [],
+    store = true,
+}) {
     const geminiKey = process.env.GEMINI_API_KEY;
     if (!geminiKey) {
-        return { answer: null, usedModel: null };
+        return { answer: null, usedModel: null, interactionId: null };
     }
 
     try {
@@ -94,21 +158,54 @@ async function askGemini({ prompt, systemInstruction, models, timeoutMs = MODEL_
             },
         });
 
+        const now = Date.now();
+
+        // Step A: Try stateful previous_interaction_id first when same model is healthy
+        if (previousInteractionId && preferredModel && store !== false && (modelCooldowns.get(preferredModel) || 0) <= now) {
+            const { interactionInput: singleTurnInput } = buildGeminiInputs(prompt, images, []);
+            try {
+                const interaction = await ai.interactions.create(
+                    {
+                        model: preferredModel,
+                        input: singleTurnInput,
+                        previous_interaction_id: previousInteractionId,
+                        ...(systemInstruction ? { system_instruction: systemInstruction } : {}),
+                    },
+                    {
+                        timeout_ms: timeoutMs,
+                        retries: { strategy: 'none' },
+                    }
+                );
+                if (interaction?.output_text) {
+                    modelCooldowns.delete(preferredModel);
+                    return {
+                        answer: interaction.output_text.trim(),
+                        usedModel: preferredModel,
+                        interactionId: interaction.id || null,
+                    };
+                }
+            } catch (err) {
+                if (isTransientUnavailable(err)) {
+                    modelCooldowns.set(preferredModel, Date.now() + MODEL_COOLDOWN_MS);
+                }
+                console.warn(`[ai] previous_interaction_id failed on ${preferredModel}, replaying local history...`);
+            }
+        }
+
         const allModels = [...new Set(
             (models && models.length > 0 ? models : [
                 process.env.GEMINI_MODEL,
-                'gemini-4-hydrogen',
-                'gemini-3.8-flash',
                 'gemini-3.5-flash-lite',
                 'gemini-3.1-flash-lite',
+                'gemini-3.8-flash',
             ]).filter(Boolean)
         )];
 
-        const now = Date.now();
-        const readyModels = allModels.filter(m => (modelCooldowns.get(m) || 0) <= now);
+        const readyModels = allModels.filter(m => (modelCooldowns.get(m) || 0) <= Date.now());
         const modelsToTry = readyModels.length > 0 ? readyModels : allModels;
-        const { interactionInput, generateContentInput } = buildGeminiInputs(prompt, images);
+        const { interactionInput, generateContentInput } = buildGeminiInputs(prompt, images, historyTurns);
 
+        // Step B: Stateless / local history replay failover
         for (const model of modelsToTry) {
             try {
                 const interaction = await ai.interactions.create(
@@ -116,6 +213,7 @@ async function askGemini({ prompt, systemInstruction, models, timeoutMs = MODEL_
                         model,
                         input: interactionInput,
                         ...(systemInstruction ? { system_instruction: systemInstruction } : {}),
+                        ...(store === false ? { store: false } : {}),
                     },
                     {
                         timeout_ms: timeoutMs,
@@ -127,6 +225,7 @@ async function askGemini({ prompt, systemInstruction, models, timeoutMs = MODEL_
                     return {
                         answer: interaction.output_text.trim(),
                         usedModel: model,
+                        interactionId: interaction.id || null,
                     };
                 }
             } catch (err) {
@@ -148,6 +247,7 @@ async function askGemini({ prompt, systemInstruction, models, timeoutMs = MODEL_
                         return {
                             answer: res.text.trim(),
                             usedModel: model,
+                            interactionId: null,
                         };
                     }
                 } catch (err2) {
@@ -162,7 +262,7 @@ async function askGemini({ prompt, systemInstruction, models, timeoutMs = MODEL_
         console.error('Gemini error:', err.message);
     }
 
-    return { answer: null, usedModel: null };
+    return { answer: null, usedModel: null, interactionId: null };
 }
 
 module.exports = {

@@ -51,7 +51,7 @@ module.exports = {
 
         try {
             await channel.permissionOverwrites.edit(role, { SendMessages: false });
-            const lockedMsg = `djt me chúng mày im tất hộ bố`;
+            const lockedMsg = `djt me chúng mày im tất hộ mẹ`;
             if (isInteraction) {
                 const components = ephemeral ? [createShareRow()] : [];
                 await messageOrInteraction.reply({ content: lockedMsg, components, ephemeral });

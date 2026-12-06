@@ -25,6 +25,9 @@ const PROTECTED_COMMANDS = new Set([
     'trig',
     'customtrigger',
     'triggers',
+    'aimem',
+    'memory',
+    'vibe',
 ]);
 
 /**
