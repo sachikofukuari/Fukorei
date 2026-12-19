@@ -19,16 +19,16 @@ const execAsync = promisify(exec);
 
 const GLOBAL_HUB_QUERIES = [
     'Singapore',
+    'Ho Chi Minh',
+    'Ha Noi',
     'Hong Kong',
     'Tokyo',
     'Seoul',
+    'Sydney',
     'Frankfurt',
     'London',
     'New York',
     'Los Angeles',
-    'Sydney',
-    'Ho Chi Minh',
-    'Ha Noi',
 ];
 
 function resolveSpeedtestBin() {
@@ -70,18 +70,21 @@ async function getAvailableServers() {
         return cachedServers;
     }
 
-    const serverMap = new Map();
-    const addServer = (id, name, location) => {
+    const makeServerEntry = (id, name, location) => {
         const sid = String(id || '').trim();
-        if (!sid || serverMap.has(sid)) return;
+        if (!sid) return null;
         const cleanName = String(name || `Server ${sid}`).trim().slice(0, 90) || `Server ${sid}`;
         const cleanLocation = String(location || 'Unknown location').trim().slice(0, 95) || 'Unknown location';
-        serverMap.set(sid, {
+        return {
             id: sid,
             name: cleanName,
             location: cleanLocation,
-        });
+        };
     };
+
+    const localCliServers = [];
+    const nearestApiServers = [];
+    const hubResults = GLOBAL_HUB_QUERIES.map(() => []);
 
     const localCliPromise = execAsync(`"${SPEEDTEST_BIN}" -L`, { encoding: 'utf8', timeout: 6000 })
         .then(({ stdout }) => {
@@ -89,7 +92,8 @@ async function getAvailableServers() {
             for (const line of lines) {
                 const match = line.match(/^\s*(\d+)\s+(.+?)\s{2,}(.+?)\s{2,}(.+)$/);
                 if (match) {
-                    addServer(match[1], match[2], `${match[3].trim()}, ${match[4].trim()}`);
+                    const entry = makeServerEntry(match[1], match[2], `${match[3].trim()}, ${match[4].trim()}`);
+                    if (entry) localCliServers.push(entry);
                 }
             }
         })
@@ -102,27 +106,42 @@ async function getAvailableServers() {
         .then((res) => {
             if (Array.isArray(res.data)) {
                 for (const s of res.data) {
-                    addServer(s.id, s.sponsor || s.name, [s.name, s.country].filter(Boolean).join(', '));
+                    const entry = makeServerEntry(s.id, s.sponsor || s.name, [s.name, s.country].filter(Boolean).join(', '));
+                    if (entry) nearestApiServers.push(entry);
                 }
             }
         })
         .catch(() => {});
 
-    const hubPromises = GLOBAL_HUB_QUERIES.map((q) =>
+    const hubPromises = GLOBAL_HUB_QUERIES.map((q, idx) =>
         axios
             .get(`https://www.speedtest.net/api/js/servers?engine=js&https_functional=true&search=${encodeURIComponent(q)}&limit=5`, { timeout: 4000 })
             .then((res) => {
                 if (Array.isArray(res.data)) {
                     for (const s of res.data) {
-                        addServer(s.id, s.sponsor || s.name, [s.name, s.country].filter(Boolean).join(', '));
+                        const entry = makeServerEntry(s.id, s.sponsor || s.name, [s.name, s.country].filter(Boolean).join(', '));
+                        if (entry) hubResults[idx].push(entry);
                     }
                 }
             })
             .catch(() => {})
     );
 
-    // Wait for local CLI and nearest API first, plus all regional hub queries
     await Promise.allSettled([localCliPromise, nearestApiPromise, ...hubPromises]);
+
+    // Merge deterministically: regional hubs in priority order first, then local CLI, then nearest API
+    // (prevents race-condition ordering or GeoIP quirks from flooding page 1 with distant cities)
+    const serverMap = new Map();
+    const addEntry = (entry) => {
+        if (!entry || serverMap.has(entry.id)) return;
+        serverMap.set(entry.id, entry);
+    };
+
+    for (const group of hubResults) {
+        for (const entry of group) addEntry(entry);
+    }
+    for (const entry of localCliServers) addEntry(entry);
+    for (const entry of nearestApiServers) addEntry(entry);
 
     const servers = Array.from(serverMap.values());
     if (servers.length > 0) {
