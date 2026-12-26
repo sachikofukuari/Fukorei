@@ -2,6 +2,7 @@ const path = require('path');
 const { SlashCommandBuilder } = require('discord.js');
 const {
     extractUrlFromText,
+    extractUrlFromMessage,
     extractPlayableAttachment,
     downloadAudioForPlayback,
 } = require('../../utils/ytdlpHelper');
@@ -98,7 +99,7 @@ module.exports = {
                 chosenUrl = extractUrlFromText(args.join(' '));
             }
             if (!chosenAttachment && !chosenUrl && refMsg) {
-                chosenUrl = extractUrlFromText(refMsg.content || '');
+                chosenUrl = extractUrlFromMessage(refMsg);
             }
         }
 

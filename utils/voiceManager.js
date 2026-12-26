@@ -13,6 +13,7 @@ const {
 
 const { synthesizeTtsToFile } = require('./ttsManager');
 const { getFfmpegPath } = require('./binaryResolver');
+const { isOwner } = require('./adminManager');
 
 const IDLE_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
 const EMPTY_VC_TIMEOUT_MS = 30 * 1000; // 30 seconds
@@ -23,16 +24,6 @@ let voiceEventsInitialized = false;
 
 function resolveFfmpegPath() {
     return getFfmpegPath();
-}
-
-function isValidHttpUrl(value) {
-    if (!value || typeof value !== 'string') return false;
-    try {
-        const parsed = new URL(value);
-        return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-    } catch {
-        return false;
-    }
 }
 
 function clearTimers(state) {
@@ -81,6 +72,8 @@ function createGuildState(guildId) {
         guildId,
         connection: null,
         channelId: null,
+        connectingPromise: null,
+        connectingChannelId: null,
         player,
         queue: [],
         current: null,
@@ -246,10 +239,26 @@ function playFfmpegStream(state, ffmpegArgs) {
         state.currentFfmpeg = ffmpeg;
         let stderrBuf = '';
         let settled = false;
+        let enteredPlaying = false;
+        let bufferingTimer = null;
+        let idleWaitTimer = null;
+        let bytesEmitted = 0;
+        let ffmpegClosed = false;
+        let ffmpegExitCode = null;
+        let idlePending = false;
 
         const finish = (outcome) => {
             if (settled) return;
             settled = true;
+            if (bufferingTimer) {
+                clearTimeout(bufferingTimer);
+                bufferingTimer = null;
+            }
+            if (idleWaitTimer) {
+                clearTimeout(idleWaitTimer);
+                idleWaitTimer = null;
+            }
+            state.player.off(AudioPlayerStatus.Playing, onPlaying);
             state.player.off(AudioPlayerStatus.Idle, onIdle);
             state.player.off('error', onPlayerError);
             killFfmpeg(ffmpeg);
@@ -259,8 +268,44 @@ function playFfmpegStream(state, ffmpegArgs) {
             resolve(outcome);
         };
 
+        const resolveAfterIdle = () => {
+            if (settled) return;
+            if (state.currentSkipped) {
+                return finish({ ok: false, skipped: true });
+            }
+            if (ffmpegExitCode && ffmpegExitCode !== 0) {
+                return finish({
+                    ok: false,
+                    skipped: false,
+                    error: new Error(stderrBuf.trim().slice(0, 250) || `ffmpeg exited with code ${ffmpegExitCode}`),
+                });
+            }
+            if (bytesEmitted === 0) {
+                return finish({
+                    ok: false,
+                    skipped: false,
+                    error: new Error(stderrBuf.trim().slice(0, 250) || 'ffmpeg produced no audio data'),
+                });
+            }
+            return finish({ ok: true, skipped: false });
+        };
+
+        const onPlaying = () => {
+            enteredPlaying = true;
+            if (bufferingTimer) {
+                clearTimeout(bufferingTimer);
+                bufferingTimer = null;
+            }
+        };
+
         const onIdle = () => {
-            finish({ ok: !state.currentSkipped, skipped: state.currentSkipped });
+            if (state.currentSkipped || ffmpegClosed) {
+                return resolveAfterIdle();
+            }
+            idlePending = true;
+            idleWaitTimer = setTimeout(() => {
+                resolveAfterIdle();
+            }, 350);
         };
 
         const onPlayerError = (err) => {
@@ -272,6 +317,10 @@ function playFfmpegStream(state, ffmpegArgs) {
             if (stderrBuf.length < 1024) {
                 stderrBuf += chunk.toString();
             }
+        });
+
+        ffmpeg.stdout.on('data', (chunk) => {
+            bytesEmitted += chunk.length;
         });
 
         ffmpeg.stdout.on('error', (err) => {
@@ -289,13 +338,43 @@ function playFfmpegStream(state, ffmpegArgs) {
         });
 
         ffmpeg.on('close', (code) => {
+            ffmpegClosed = true;
+            ffmpegExitCode = code;
             if (code && code !== 0 && !state.currentSkipped && stderrBuf.trim()) {
                 console.warn(`ffmpeg exited (${code}) in guild ${state.guildId}: ${stderrBuf.trim().slice(0, 250)}`);
             }
+            if (idlePending && !settled) {
+                resolveAfterIdle();
+                return;
+            }
+            if (code && code !== 0 && !state.currentSkipped && !enteredPlaying && !settled) {
+                try {
+                    state.player.stop(true);
+                } catch {}
+                finish({
+                    ok: false,
+                    skipped: false,
+                    error: new Error(stderrBuf.trim().slice(0, 250) || `ffmpeg exited with code ${code}`),
+                });
+            }
         });
 
+        state.player.once(AudioPlayerStatus.Playing, onPlaying);
         state.player.once(AudioPlayerStatus.Idle, onIdle);
         state.player.once('error', onPlayerError);
+
+        bufferingTimer = setTimeout(() => {
+            if (!settled && !enteredPlaying) {
+                try {
+                    state.player.stop(true);
+                } catch {}
+                finish({
+                    ok: false,
+                    skipped: false,
+                    error: new Error('audio stream timed out while buffering'),
+                });
+            }
+        }, 25000);
 
         try {
             const resource = createAudioResource(ffmpeg.stdout, {
@@ -373,6 +452,8 @@ async function processQueue(guildId) {
 
                     if (outcome.ok && !outcome.skipped && !state.destroyed && item.message?.react) {
                         await item.message.react('🤐').catch(() => {});
+                    } else if (!outcome.ok && !outcome.skipped && !state.destroyed && item.message?.react) {
+                        await item.message.react('❌').catch(() => {});
                     }
                 } catch (err) {
                     console.error(`TTS playback error in guild ${guildId}:`, err?.message || err);
@@ -381,6 +462,9 @@ async function processQueue(guildId) {
                         if (botId) {
                             await item.message.reactions.cache.get('🗣️')?.users?.remove(botId).catch(() => {});
                         }
+                    }
+                    if (!state.destroyed && !state.currentSkipped && item.message?.react) {
+                        await item.message.react('❌').catch(() => {});
                     }
                 } finally {
                     await safeCleanup(ttsResult?.cleanup);
@@ -395,10 +479,12 @@ async function processQueue(guildId) {
                     if (item.filePath) {
                         input = item.filePath;
                     } else if (item.sourceUrl) {
-                        if (!isValidHttpUrl(item.sourceUrl)) {
-                            throw new Error('Invalid media source URL');
+                        const { validateMediaUrl } = require('./ytdlpHelper');
+                        const validation = await validateMediaUrl(item.sourceUrl);
+                        if (!validation.ok) {
+                            throw new Error(validation.error || 'Invalid media source URL');
                         }
-                        input = item.sourceUrl;
+                        input = validation.url;
                         isRemote = true;
                     } else {
                         throw new Error('Media queue item has neither filePath nor sourceUrl');
@@ -406,6 +492,8 @@ async function processQueue(guildId) {
 
                     const ffmpegArgs = isRemote
                         ? [
+                            '-user_agent',
+                            'Mozilla/5.0',
                             '-reconnect',
                             '1',
                             '-reconnect_streamed',
@@ -495,6 +583,23 @@ async function enqueueItem(guild, voiceChannel, item) {
         state = createGuildState(guild.id);
     }
 
+    // Single-flight VC join lock
+    if (state.connectingPromise) {
+        if (state.connectingChannelId === voiceChannel.id) {
+            try {
+                await state.connectingPromise;
+            } catch (err) {
+                return { ok: false, error: err?.message || 'failed to join voice channel.' };
+            }
+            state = guildStates.get(guild.id);
+            if (!state) {
+                state = createGuildState(guild.id);
+            }
+        } else {
+            return { ok: false, error: 'bot is currently connecting to another voice channel.' };
+        }
+    }
+
     // Check if bot is connected to a different VC in the same guild
     if (
         state.connection &&
@@ -522,7 +627,12 @@ async function enqueueItem(guild, voiceChannel, item) {
 
     if (needsJoin) {
         try {
-            await connectToChannel(guild, voiceChannel, state);
+            state.connectingChannelId = voiceChannel.id;
+            state.connectingPromise = connectToChannel(guild, voiceChannel, state).finally(() => {
+                state.connectingPromise = null;
+                state.connectingChannelId = null;
+            });
+            await state.connectingPromise;
         } catch (err) {
             if (!state.processing && state.queue.length === 0) {
                 cleanupState(guild.id);
@@ -615,6 +725,29 @@ function getQueueState(guildId) {
     };
 }
 
+function canControlVoice(guild, member, userId) {
+    const state = guild ? guildStates.get(guild.id) : null;
+    if (!state || !state.channelId) {
+        return { ok: true };
+    }
+    if (isOwner(userId)) {
+        return { ok: true };
+    }
+    if (
+        member?.permissions?.has?.(PermissionsBitField.Flags.MoveMembers) ||
+        member?.permissions?.has?.(PermissionsBitField.Flags.ManageChannels)
+    ) {
+        return { ok: true };
+    }
+    if (member?.voice?.channelId === state.channelId) {
+        return { ok: true };
+    }
+    return {
+        ok: false,
+        error: 'you must be in the same voice channel as the bot to use this command.',
+    };
+}
+
 module.exports = {
     initVoiceEvents,
     enqueueItem,
@@ -623,4 +756,6 @@ module.exports = {
     leave,
     getQueueState,
     resolveFfmpegPath,
+    canControlVoice,
+    playFfmpegStream,
 };

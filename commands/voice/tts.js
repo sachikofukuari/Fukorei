@@ -141,12 +141,16 @@ module.exports = {
         }
 
         let subcommand = null;
+        let prefixSpeakFromSlice = false;
         if (isInteraction) {
             subcommand = messageOrInteraction.options.getSubcommand();
         } else {
             const first = (args[0] || '').toLowerCase();
             if (['voice', 'speed', 'lang', 'channel', 'settings'].includes(first)) {
                 subcommand = first;
+            } else if (first === 'speak') {
+                subcommand = 'speak';
+                prefixSpeakFromSlice = true;
             } else {
                 subcommand = 'speak';
             }
@@ -177,28 +181,42 @@ module.exports = {
 
         // --- VOICE ---
         if (subcommand === 'voice') {
-            const langArg = isInteraction
-                ? messageOrInteraction.options.getString('language')
-                : (args[1] || '').toLowerCase();
-            const voiceArg = isInteraction
-                ? messageOrInteraction.options.getString('voice')
-                : args.slice(2).join(' ').trim();
+            let langArg;
+            let voiceArg;
 
-            if (!['vi', 'en'].includes(langArg) || !voiceArg) {
-                return reply('usage: `f tts voice <vi|en> <voice>` (see `f voices` for options).', true);
+            if (isInteraction) {
+                langArg = messageOrInteraction.options.getString('language');
+                voiceArg = messageOrInteraction.options.getString('voice');
+            } else {
+                const arg1 = (args[1] || '').toLowerCase();
+                if (['vi', 'en'].includes(arg1)) {
+                    langArg = arg1;
+                    voiceArg = args.slice(2).join(' ').trim();
+                } else {
+                    langArg = null;
+                    voiceArg = args.slice(1).join(' ').trim();
+                }
             }
 
-            const resolved = resolveVoiceInput(voiceArg, langArg);
+            if (!voiceArg) {
+                return reply('usage: `f tts voice [vi|en] <voice>` (see `f voices` for options).', true);
+            }
+
+            const resolved = langArg
+                ? resolveVoiceInput(voiceArg, langArg)
+                : resolveVoiceInput(voiceArg);
             if (!resolved) {
-                return reply(`unknown ${langArg.toUpperCase()} voice \`${voiceArg}\`. run \`f voices\` to see available voices.`, true);
+                const langHint = langArg ? ` ${langArg.toUpperCase()}` : '';
+                return reply(`unknown${langHint} voice \`${voiceArg}\`. run \`f voices\` to see available voices.`, true);
             }
 
-            const patch = langArg === 'en'
+            const targetLang = langArg || resolved.lang;
+            const patch = targetLang === 'en'
                 ? { enVoice: resolved.voice.name }
                 : { viVoice: resolved.voice.name };
             await updateUserTtsSettings(user.id, patch);
 
-            return reply(`updated your **${langArg.toUpperCase()}** TTS voice to **${resolved.voice.label}** (\`${resolved.voice.name}\`).`);
+            return reply(`updated your **${targetLang.toUpperCase()}** TTS voice to **${resolved.voice.label}** (\`${resolved.voice.name}\`).`);
         }
 
         // --- SPEED ---
@@ -243,11 +261,29 @@ module.exports = {
                 const arg2 = args[2];
                 if (!arg1 || arg1 === 'list') {
                     action = 'list';
-                } else if (arg1 === 'clear' || arg1 === 'off') {
+                } else if (arg1 === 'clear') {
                     action = 'clear';
-                } else if (arg1 === 'add') {
+                } else if (arg1 === 'on' || arg1 === 'add') {
                     action = 'add';
                     targetChannelId = parseChannelId(arg2, messageOrInteraction) || messageOrInteraction.channel?.id;
+                } else if (arg1 === 'off') {
+                    if (arg2) {
+                        const parsedId = parseChannelId(arg2, messageOrInteraction);
+                        if (!parsedId) {
+                            return reply('usage: `f tts channel off [#channel]`', true);
+                        }
+                        action = 'remove';
+                        targetChannelId = parsedId;
+                    } else {
+                        const currentId = messageOrInteraction.channel?.id;
+                        const activeChannels = getAutoTtsChannels(guild.id);
+                        if (currentId && activeChannels.includes(currentId)) {
+                            action = 'remove';
+                            targetChannelId = currentId;
+                        } else {
+                            action = 'clear';
+                        }
+                    }
                 } else if (arg1 === 'remove' || arg1 === 'rm' || arg1 === 'del') {
                     action = 'remove';
                     targetChannelId = parseChannelId(arg2, messageOrInteraction) || messageOrInteraction.channel?.id;
@@ -257,7 +293,7 @@ module.exports = {
                         action = 'add';
                         targetChannelId = parsedId;
                     } else {
-                        return reply('usage: `f tts channel [add #channel | remove #channel | list | clear]`', true);
+                        return reply('usage: `f tts channel [on/add #channel | off/remove #channel | list | clear]`', true);
                     }
                 }
             }
@@ -297,7 +333,7 @@ module.exports = {
         // --- SPEAK ---
         const rawText = isInteraction
             ? messageOrInteraction.options.getString('text')
-            : args.join(' ').trim();
+            : (prefixSpeakFromSlice ? args.slice(1) : args).join(' ').trim();
 
         if (!rawText) {
             return reply('please provide text to speak. usage: `f tts <text>` (or `f tts settings`)', true);

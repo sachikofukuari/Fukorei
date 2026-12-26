@@ -56,6 +56,25 @@ function getCookieArgs() {
     return [];
 }
 
+function formatYtdlpError(err) {
+    const raw = typeof err === 'string' ? err : (err?.message || String(err || 'process failed'));
+    const trimmed = raw.trim();
+    if (!trimmed) return 'process failed';
+    if (trimmed.includes('[resolver-v2 |')) {
+        return trimmed.slice(0, 400);
+    }
+    const lines = trimmed
+        .split(/\r?\n/)
+        .map(line => line.trim())
+        .filter(Boolean);
+    for (let i = lines.length - 1; i >= 0; i--) {
+        if (/^ERROR:/i.test(lines[i])) {
+            return lines[i].slice(0, 400);
+        }
+    }
+    return trimmed.slice(-400);
+}
+
 function runProcess(binary, args, { timeout = 30000, maxBuffer = 8 * 1024 * 1024 } = {}) {
     return new Promise((resolve, reject) => {
         execFile(
@@ -77,7 +96,7 @@ function runProcess(binary, args, { timeout = 30000, maxBuffer = 8 * 1024 * 1024
                         return reject(wrapped);
                     }
                     const stderrText = (stderr || '').toString().trim();
-                    const detail = stderrText ? stderrText.slice(-500) : (err.message || 'process failed');
+                    const detail = formatYtdlpError(stderrText || err.message || 'process failed');
                     const wrapped = new Error(detail);
                     wrapped.code = err.code;
                     return reject(wrapped);
@@ -208,7 +227,26 @@ function extractUrlFromText(text) {
     if (!text || typeof text !== 'string') return null;
     const match = text.match(/https?:\/\/\S+/i);
     if (!match) return null;
-    return match[0].replace(/[)>\].,;"']+$/g, '');
+    return match[0].replace(/[)>\].,;"'|`]+$/g, '');
+}
+
+function extractUrlFromMessage(message) {
+    if (!message) return null;
+    const contentUrl = extractUrlFromText(message.content || '');
+    if (contentUrl) return contentUrl;
+
+    const embeds = Array.isArray(message.embeds) ? message.embeds : [];
+    for (const embed of embeds) {
+        const candidates = [
+            extractUrlFromText(embed?.url || ''),
+            extractUrlFromText(embed?.video?.url || ''),
+            extractUrlFromText(embed?.description || ''),
+        ];
+        for (const candidate of candidates) {
+            if (candidate) return candidate;
+        }
+    }
+    return null;
 }
 
 function extractPlayableAttachment(message) {
@@ -326,7 +364,7 @@ async function transcodeVideoToFit(inputPath, outputPath, durationSec, maxBytes,
         '-i',
         inputPath,
         '-vf',
-        `scale='min(${scaleWidth},iw)':-2`,
+        `scale='min(${scaleWidth},iw)':'min(${scaleWidth},ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2`,
         '-c:v',
         'libx264',
         '-preset',
@@ -609,12 +647,15 @@ module.exports = {
     getFfmpegPath,
     getFfprobePath,
     getCookieArgs,
+    formatYtdlpError,
     validateMediaUrl,
     getGuildUploadLimitBytes,
     extractUrlFromText,
+    extractUrlFromMessage,
     extractPlayableAttachment,
     probeMediaInfo,
     probeMediaFile,
+    transcodeVideoToFit,
     downloadVideoForDiscord,
     downloadAudioForDiscord,
     downloadAudioForPlayback,

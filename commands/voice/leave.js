@@ -1,5 +1,5 @@
 const { SlashCommandBuilder } = require('discord.js');
-const { leave } = require('../../utils/voiceManager');
+const { leave, canControlVoice } = require('../../utils/voiceManager');
 const { isEphemeral } = require('../../utils/settingsManager');
 
 module.exports = {
@@ -22,6 +22,13 @@ module.exports = {
             return isInteraction
                 ? messageOrInteraction.reply({ content: msg, ephemeral: true }).catch(() => {})
                 : messageOrInteraction.reply(msg).catch(() => {});
+        }
+
+        const perm = canControlVoice(guild, messageOrInteraction.member, user.id);
+        if (!perm.ok) {
+            return isInteraction
+                ? messageOrInteraction.reply({ content: perm.error, ephemeral: true }).catch(() => {})
+                : messageOrInteraction.reply(perm.error).catch(() => {});
         }
 
         const res = leave(guild.id);

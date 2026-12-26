@@ -103,17 +103,22 @@ function sanitizeTtsText(rawText, message = null) {
     // 6. Remove custom Discord emojis <:name:id> or <a:name:id>
     text = text.replace(/<a?:\w+:\d+>/g, ' ');
 
-    // 7. Strip markdown formatting symbols (*, _, ~, `, ||, leading > quote markers)
+    // 7. Strip Discord timestamps, subtext markers, and Unicode pictographic emojis
+    text = text.replace(/<t:\d+(?::[tTdDfFR])?>/g, ' ');
+    text = text.replace(/^\s*-#\s+/gm, '');
+    text = text.replace(/[\p{Extended_Pictographic}\uFE0F\u200D]/gu, ' ');
+
+    // 8. Strip markdown formatting symbols (*, _, ~, `, ||, leading > quote markers)
     text = text.replace(/^\s*>+\s?/gm, '');
     text = text.replace(/\|\|/g, '');
     text = text.replace(/[*_~`]/g, '');
 
-    // 8. Collapse whitespace and trim
+    // 9. Collapse whitespace and trim
     text = text.replace(/\s+/g, ' ').trim();
 
-    if (!text) return '';
+    if (!text || !/[\p{L}\p{N}]/u.test(text)) return '';
 
-    // 9. Truncate cleanly at a word boundary to MAX_TTS_CHARS
+    // 10. Truncate cleanly at a word boundary to MAX_TTS_CHARS
     if (text.length > MAX_TTS_CHARS) {
         const slice = text.slice(0, MAX_TTS_CHARS);
         const lastSpace = slice.lastIndexOf(' ');

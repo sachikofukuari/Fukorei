@@ -7,6 +7,7 @@ const {
 } = require('discord.js');
 const {
     extractUrlFromText,
+    extractUrlFromMessage,
     getGuildUploadLimitBytes,
     downloadVideoForDiscord,
 } = require('../../utils/ytdlpHelper');
@@ -22,7 +23,7 @@ async function resolveTargetUrl(messageOrInteraction, args, isInteraction) {
     if (messageOrInteraction.reference?.messageId) {
         try {
             const refMsg = await messageOrInteraction.fetchReference();
-            const refUrl = extractUrlFromText(refMsg?.content || '');
+            const refUrl = extractUrlFromMessage(refMsg);
             if (refUrl) return refUrl;
         } catch {}
     }
@@ -77,7 +78,7 @@ module.exports = {
             const content = `**${result.title.slice(0, 120)}** (${sizeMb} MB${compressedTag})`;
 
             const components = [];
-            if (member?.voice?.channel) {
+            if (guild && member?.voice?.channel) {
                 components.push(
                     new ActionRowBuilder().addComponents(
                         new ButtonBuilder()
@@ -95,18 +96,13 @@ module.exports = {
                     files: [attachment],
                     components,
                 });
-            } else if (statusMsg) {
-                await statusMsg.edit({
-                    content,
-                    files: [attachment],
-                    components,
-                });
             } else {
                 await messageOrInteraction.reply({
                     content,
                     files: [attachment],
                     components,
                 });
+                await statusMsg?.delete().catch(() => {});
             }
         } catch (err) {
             const errText = `failed to download video: ${err?.message || 'unknown error'}`.slice(0, 1800);

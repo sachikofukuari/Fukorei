@@ -90,7 +90,7 @@ module.exports = {
             .setColor("#ddbec3")
             .setTitle("Voice, TTS & Media Commands")
             .addFields(
-                { name: "f tts (or /tts)", value: "speak text in VC, set voice/speed/lang, or configure auto-TTS channels (`//` skips auto-TTS)" },
+                { name: "f tts (or /tts)", value: "speak text in VC, set voice (`f tts voice <alias>`)/speed/lang, or toggle auto-TTS (`f tts channel on/off`; `//` skips auto-TTS)" },
                 { name: "f voices (or /voices)", value: "list available free EN/VI neural TTS voices" },
                 { name: "f download / dl (or /download)", value: "download social media videos (auto-compressed for Discord)" },
                 { name: "f audio / mp3 (or /audio)", value: "download MP3 audio from a social media URL" },

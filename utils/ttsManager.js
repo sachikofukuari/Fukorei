@@ -432,7 +432,12 @@ async function synthesizeGoogleTtsToFile({ text, lang = 'vi', speed = 1.0, tempD
                     'User-Agent': 'Mozilla/5.0',
                 },
             });
+            const contentType = String(res.headers?.['content-type'] || '').toLowerCase();
             const buf = Buffer.from(res.data);
+            const headText = buf.subarray(0, 64).toString('utf8').trimStart();
+            if (contentType.includes('text/html') || headText.startsWith('<')) {
+                throw new Error('Google TTS returned HTML instead of audio (possible rate limit)');
+            }
             if (buf.length > 0) {
                 buffers.push(buf);
             }
@@ -491,7 +496,7 @@ async function synthesizeTtsToFile({ text, voice, lang = 'vi', speed = 1.0 }) {
     for (let attempt = 1; attempt <= maxEdgeAttempts; attempt++) {
         const attemptDir = path.join(tempDir, `edge-${attempt}`);
         await fs.promises.mkdir(attemptDir, { recursive: true });
-        const tts = new MsEdgeTTS({ connectionTimeoutMs: 8000, synthesisTimeoutMs: 10000 });
+        const tts = new MsEdgeTTS({ connectionTimeoutMs: 6000, synthesisTimeoutMs: 7000 });
         let timeoutHandle = null;
 
         try {
@@ -502,8 +507,8 @@ async function synthesizeTtsToFile({ text, voice, lang = 'vi', speed = 1.0 }) {
 
             const timeoutPromise = new Promise((_, reject) => {
                 timeoutHandle = setTimeout(() => {
-                    reject(new Error('Edge TTS synthesis timed out after 10s'));
-                }, 10000);
+                    reject(new Error('Edge TTS synthesis timed out after 7s'));
+                }, 7000);
             });
 
             const result = await Promise.race([synthPromise, timeoutPromise]);
@@ -522,7 +527,7 @@ async function synthesizeTtsToFile({ text, voice, lang = 'vi', speed = 1.0 }) {
             edgeError = err;
             await fs.promises.rm(attemptDir, { recursive: true, force: true }).catch(() => {});
             if (attempt < maxEdgeAttempts) {
-                await new Promise(r => setTimeout(r, 250));
+                await new Promise(r => setTimeout(r, 200));
             }
         } finally {
             if (timeoutHandle) clearTimeout(timeoutHandle);
@@ -558,7 +563,8 @@ async function handleAutoTtsMessage(client, message) {
     if (isCommandDisabled('tts')) return;
     if (message.content?.trim().startsWith('//')) return;
 
-    const vc = message.member?.voice?.channel;
+    const member = message.member || await message.guild.members.fetch(message.author.id).catch(() => null);
+    const vc = member?.voice?.channel;
     if (!vc) return;
 
     // Lazy require to avoid circular dependency with voiceManager.js
