@@ -448,10 +448,15 @@ async function warmupBinaries() {
     } catch (err) {
         console.warn(`⚠️ Failed to bootstrap yt-dlp: ${err?.message || err}`);
     }
+    let cookiesStatus = 'none';
+    try {
+        const { getCookiesStatus } = require('./ytdlpHelper');
+        cookiesStatus = getCookiesStatus();
+    } catch {}
     console.log(
-        `🛠️ Media binaries ready [${getPlatformTag()}] — yt-dlp: ${ytdlpLabel} | ffmpeg: ${ffmpeg} | ffprobe: ${ffprobe}`
+        `🛠️ Media binaries ready [${getPlatformTag()}] — yt-dlp: ${ytdlpLabel} | ffmpeg: ${ffmpeg} | ffprobe: ${ffprobe} | cookies: ${cookiesStatus}`
     );
-    return { ytdlp: ytdlpLabel, ffmpeg, ffprobe };
+    return { ytdlp: ytdlpLabel, ffmpeg, ffprobe, cookiesStatus };
 }
 
 module.exports = {

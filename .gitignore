@@ -93,3 +93,7 @@ Thumbs.db
 
 # Local runtime binary cache
 .cache/
+
+# YouTube / yt-dlp cookies (never commit!)
+cookies.txt
+*.cookies.txt

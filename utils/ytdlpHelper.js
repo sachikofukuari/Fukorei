@@ -3,6 +3,7 @@ const os = require('os');
 const path = require('path');
 const net = require('net');
 const dns = require('dns');
+const crypto = require('crypto');
 const { execFile } = require('child_process');
 const {
     getFfmpegPath: resolveFfmpegPath,
@@ -48,12 +49,86 @@ function getYtdlpRuntimeArgs() {
     return args;
 }
 
-function getCookieArgs() {
-    const cookiesFile = process.env.YTDLP_COOKIES_FILE;
-    if (cookiesFile && fs.existsSync(cookiesFile)) {
-        return ['--cookies', cookiesFile];
+const ROOT_DIR = path.resolve(__dirname, '..');
+const DEFAULT_COOKIES_PATH = path.join(ROOT_DIR, 'cookies.txt');
+
+let cachedCookiesB64Hash = null;
+let cachedCookiesB64Path = null;
+
+function isNonEmptyCookieFile(filePath) {
+    try {
+        const stat = fs.statSync(filePath);
+        return stat.isFile() && stat.size > 0;
+    } catch {
+        return false;
     }
-    return [];
+}
+
+function getBase64CookiesPath() {
+    const raw = process.env.YTDLP_COOKIES_BASE64;
+    if (!raw || !raw.trim()) return null;
+
+    const compact = raw.replace(/\s+/g, '');
+    const hash = crypto.createHash('sha256').update(compact).digest('hex');
+    if (cachedCookiesB64Hash === hash && cachedCookiesB64Path && isNonEmptyCookieFile(cachedCookiesB64Path)) {
+        return cachedCookiesB64Path;
+    }
+
+    const decoded = Buffer.from(compact, 'base64');
+    if (decoded.length === 0) return null;
+
+    const candidateDirs = [
+        path.join(ROOT_DIR, '.cache'),
+        path.join(os.tmpdir(), 'fukorei-bin'),
+    ];
+    for (const dir of candidateDirs) {
+        try {
+            fs.mkdirSync(dir, { recursive: true });
+            const outPath = path.join(dir, 'cookies.txt');
+            fs.writeFileSync(outPath, decoded, { mode: 0o600 });
+            try {
+                fs.chmodSync(outPath, 0o600);
+            } catch {}
+            cachedCookiesB64Hash = hash;
+            cachedCookiesB64Path = outPath;
+            return outPath;
+        } catch {}
+    }
+    return null;
+}
+
+function resolveCookiesSource() {
+    const envFile = process.env.YTDLP_COOKIES_FILE?.trim();
+    if (envFile) {
+        const candidates = path.isAbsolute(envFile)
+            ? [envFile]
+            : [path.resolve(ROOT_DIR, envFile), path.resolve(envFile)];
+        for (const p of candidates) {
+            if (isNonEmptyCookieFile(p)) {
+                return { path: p, source: 'file (env)' };
+            }
+        }
+    }
+
+    const b64Path = getBase64CookiesPath();
+    if (b64Path) {
+        return { path: b64Path, source: 'base64 (env)' };
+    }
+
+    if (isNonEmptyCookieFile(DEFAULT_COOKIES_PATH)) {
+        return { path: DEFAULT_COOKIES_PATH, source: 'cookies.txt (auto)' };
+    }
+
+    return { path: null, source: 'none' };
+}
+
+function getCookieArgs() {
+    const resolved = resolveCookiesSource();
+    return resolved.path ? ['--cookies', resolved.path] : [];
+}
+
+function getCookiesStatus() {
+    return resolveCookiesSource().source;
 }
 
 function formatYtdlpError(err) {
@@ -647,6 +722,7 @@ module.exports = {
     getFfmpegPath,
     getFfprobePath,
     getCookieArgs,
+    getCookiesStatus,
     formatYtdlpError,
     validateMediaUrl,
     getGuildUploadLimitBytes,
