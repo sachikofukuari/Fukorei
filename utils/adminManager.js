@@ -118,7 +118,7 @@ async function addBlacklist(userId, username = 'unknown', reason = 'none', added
         await Blacklist.findOneAndUpdate(
             { userId },
             { userId, username, reason: data.reason, addedBy },
-            { upsert: true, new: true }
+            { upsert: true, returnDocument: 'after' }
         );
     }
 
@@ -188,7 +188,7 @@ async function disableCommand(commandName, disabledBy = 'owner', reason = 'disab
         await DisabledCommand.findOneAndUpdate(
             { commandName: name },
             { commandName: name, disabledBy, reason: data.reason },
-            { upsert: true, new: true }
+            { upsert: true, returnDocument: 'after' }
         );
     }
 

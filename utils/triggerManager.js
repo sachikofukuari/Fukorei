@@ -513,7 +513,7 @@ async function setTriggerEnabled(name, enabled) {
                 isBuiltin: Boolean(trig.isBuiltin),
                 addedBy: trig.addedBy || 'owner',
             },
-            { upsert: true, new: true }
+            { upsert: true, returnDocument: 'after' }
         );
     }
 
@@ -580,7 +580,7 @@ async function addTrigger(name, phrasesInput, response, addedBy = 'owner') {
                 isBuiltin,
                 addedBy,
             },
-            { upsert: true, new: true }
+            { upsert: true, returnDocument: 'after' }
         );
     }
 
@@ -633,7 +633,7 @@ async function deleteTrigger(nameOrPhrase) {
                     isBuiltin: true,
                     addedBy: target.addedBy || 'system',
                 },
-                { upsert: true, new: true }
+                { upsert: true, returnDocument: 'after' }
             );
         } else {
             await ManagedTrigger.deleteOne({ name: target.name });

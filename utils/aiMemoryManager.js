@@ -246,7 +246,7 @@ async function saveThreadTurn({
                         turns: trimmedTurns,
                         updatedAt: nowDate,
                     },
-                    { upsert: true, new: true }
+                    { upsert: true, returnDocument: 'after' }
                 )
             )
         ).catch(err => console.error('❌ Failed to persist AI thread:', err.message));
@@ -338,7 +338,7 @@ async function persistProfile(profile) {
             recentSamples: profile.recentSamples,
             lastSeenAt: profile.lastSeenAt,
         },
-        { upsert: true, new: true }
+        { upsert: true, returnDocument: 'after' }
     ).catch(() => {});
 }
 
@@ -485,7 +485,7 @@ async function persistServerVibe(vibe) {
             sampleCount: vibe.sampleCount,
             lastUpdatedAt: vibe.lastUpdatedAt,
         },
-        { upsert: true, new: true }
+        { upsert: true, returnDocument: 'after' }
     ).catch(() => {});
 }
 

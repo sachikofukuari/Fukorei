@@ -274,7 +274,7 @@ async function updateUserTtsSettings(userId, patch = {}) {
                 speed: updated.speed,
                 langMode: updated.langMode,
             },
-            { upsert: true, new: true }
+            { upsert: true, returnDocument: 'after' }
         );
     }
 
@@ -307,7 +307,7 @@ async function addAutoTtsChannel(guildId, channelId) {
         await GuildTtsConfig.findOneAndUpdate(
             { guildId },
             { guildId, channelIds },
-            { upsert: true, new: true }
+            { upsert: true, returnDocument: 'after' }
         );
     }
     return channelIds;
@@ -328,7 +328,7 @@ async function removeAutoTtsChannel(guildId, channelId) {
         await GuildTtsConfig.findOneAndUpdate(
             { guildId },
             { guildId, channelIds },
-            { upsert: true, new: true }
+            { upsert: true, returnDocument: 'after' }
         );
     }
     return channelIds;
@@ -342,7 +342,7 @@ async function clearAutoTtsChannels(guildId) {
         await GuildTtsConfig.findOneAndUpdate(
             { guildId },
             { guildId, channelIds: [] },
-            { upsert: true, new: true }
+            { upsert: true, returnDocument: 'after' }
         );
     }
     return [];

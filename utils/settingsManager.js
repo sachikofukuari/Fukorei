@@ -50,7 +50,7 @@ async function setEphemeral(userId, value) {
         await UserPreference.findOneAndUpdate(
             { userId },
             { userId, ephemeral: boolValue },
-            { upsert: true, new: true }
+            { upsert: true, returnDocument: 'after' }
         );
     }
     return boolValue;
