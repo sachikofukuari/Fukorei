@@ -12,6 +12,7 @@ const {
 } = require('@discordjs/voice');
 
 const { synthesizeTtsToFile } = require('./ttsManager');
+const { getFfmpegPath } = require('./binaryResolver');
 
 const IDLE_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
 const EMPTY_VC_TIMEOUT_MS = 30 * 1000; // 30 seconds
@@ -21,7 +22,7 @@ const guildStates = new Map();
 let voiceEventsInitialized = false;
 
 function resolveFfmpegPath() {
-    return process.env.FFMPEG_PATH || 'ffmpeg';
+    return getFfmpegPath();
 }
 
 function isValidHttpUrl(value) {

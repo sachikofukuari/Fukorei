@@ -10,6 +10,7 @@ const TtsSetting = require('../schema/ttssettingschema');
 const GuildTtsConfig = require('../schema/guildttsschema');
 const { sanitizeTtsText, detectLanguage } = require('./ttsLangDetect');
 const { isCommandDisabled } = require('./adminManager');
+const { getFfmpegPath } = require('./binaryResolver');
 
 const VI_VOICES = {
     hoaimy: {
@@ -369,7 +370,7 @@ function splitTextIntoChunks(text, maxLen = 180) {
 }
 
 function runFfmpegAtempo(rawPath, outPath, speed) {
-    const ffmpegPath = process.env.FFMPEG_PATH || 'ffmpeg';
+    const ffmpegPath = getFfmpegPath();
     return new Promise((resolve, reject) => {
         execFile(
             ffmpegPath,

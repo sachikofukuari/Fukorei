@@ -4,6 +4,12 @@ const path = require('path');
 const net = require('net');
 const dns = require('dns');
 const { execFile } = require('child_process');
+const {
+    getFfmpegPath: resolveFfmpegPath,
+    getFfprobePath: resolveFfprobePath,
+    getFfmpegLocationForYtdlp,
+    ensureYtdlpPath,
+} = require('./binaryResolver');
 
 const PLAYABLE_EXTENSIONS = new Set([
     '.mp3',
@@ -24,11 +30,22 @@ function getYtdlpPath() {
 }
 
 function getFfmpegPath() {
-    return process.env.FFMPEG_PATH || 'ffmpeg';
+    return resolveFfmpegPath();
 }
 
 function getFfprobePath() {
-    return process.env.FFPROBE_PATH || 'ffprobe';
+    return resolveFfprobePath();
+}
+
+function getYtdlpRuntimeArgs() {
+    const args = ['--js-runtimes', `node:${process.execPath}`];
+    try {
+        const ffmpegDir = getFfmpegLocationForYtdlp();
+        if (ffmpegDir) {
+            args.push('--ffmpeg-location', ffmpegDir);
+        }
+    } catch {}
+    return args;
 }
 
 function getCookieArgs() {
@@ -215,15 +232,17 @@ function sanitizeFilename(title, ext = '.mp4') {
 }
 
 async function probeMediaInfo(url) {
+    const ytdlpBin = await ensureYtdlpPath();
     const args = [
         ...getCookieArgs(),
+        ...getYtdlpRuntimeArgs(),
         '--dump-single-json',
         '--no-playlist',
         '--no-warnings',
         '--',
         url,
     ];
-    const { stdout } = await runProcess(getYtdlpPath(), args, { timeout: 25000 });
+    const { stdout } = await runProcess(ytdlpBin, args, { timeout: 25000 });
     let data;
     try {
         data = JSON.parse(stdout);
@@ -350,10 +369,12 @@ async function downloadVideoForDiscord(rawUrl, maxBytes) {
     };
 
     try {
+        const ytdlpBin = await ensureYtdlpPath();
         const formatSelector =
             'bestvideo[vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]/best[vcodec^=avc1][ext=mp4]/bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b';
         const args = [
             ...getCookieArgs(),
+            ...getYtdlpRuntimeArgs(),
             '--no-playlist',
             '--no-warnings',
             '--max-filesize',
@@ -368,7 +389,7 @@ async function downloadVideoForDiscord(rawUrl, maxBytes) {
             url,
         ];
 
-        await runProcess(getYtdlpPath(), args, { timeout: 120000 });
+        await runProcess(ytdlpBin, args, { timeout: 120000 });
         const downloadedPath = await findDownloadedFile(tempDir, 'input.');
         if (!downloadedPath) {
             throw new Error('download completed but output file was not found.');
@@ -441,8 +462,10 @@ async function downloadAudioForDiscord(rawUrl, maxBytes) {
     };
 
     try {
+        const ytdlpBin = await ensureYtdlpPath();
         const args = [
             ...getCookieArgs(),
+            ...getYtdlpRuntimeArgs(),
             '--no-playlist',
             '--no-warnings',
             '--max-filesize',
@@ -458,7 +481,7 @@ async function downloadAudioForDiscord(rawUrl, maxBytes) {
             url,
         ];
 
-        await runProcess(getYtdlpPath(), args, { timeout: 120000 });
+        await runProcess(ytdlpBin, args, { timeout: 120000 });
         const downloadedPath = await findDownloadedFile(tempDir, 'audio.');
         if (!downloadedPath) {
             throw new Error('audio download completed but output file was not found.');
@@ -536,8 +559,10 @@ async function downloadAudioForPlayback(rawUrl) {
     };
 
     try {
+        const ytdlpBin = await ensureYtdlpPath();
         const args = [
             ...getCookieArgs(),
+            ...getYtdlpRuntimeArgs(),
             '--no-playlist',
             '--no-warnings',
             '--max-filesize',
@@ -550,7 +575,7 @@ async function downloadAudioForPlayback(rawUrl) {
             url,
         ];
 
-        await runProcess(getYtdlpPath(), args, { timeout: 120000 });
+        await runProcess(ytdlpBin, args, { timeout: 120000 });
         const downloadedPath = await findDownloadedFile(tempDir, 'track.');
         if (!downloadedPath) {
             throw new Error('download completed but audio track was not found.');

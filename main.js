@@ -14,6 +14,7 @@ const { initAiMemory } = require('./utils/aiMemoryManager');
 const { initTtsSettings, handleAutoTtsMessage } = require('./utils/ttsManager');
 const { initVoiceEvents, enqueueItem } = require('./utils/voiceManager');
 const { extractPlayableAttachment } = require('./utils/ytdlpHelper');
+const { warmupBinaries } = require('./utils/binaryResolver');
 const {
     Client,
     GatewayIntentBits,
@@ -86,6 +87,8 @@ client.on(Events.ClientReady, async () => {
     client.user.setActivity('your mom', { type: ActivityType.Custom });
     // Register voice state cleanup/auto-leave listener
     initVoiceEvents(client);
+    // Warm up yt-dlp / ffmpeg / ffprobe binaries asynchronously (auto-downloads yt-dlp if missing)
+    warmupBinaries().catch(() => {});
 
     if (url) {
         try {
