@@ -4,32 +4,59 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const axios = require('axios');
 
-const CACHE_DIR = path.join(os.tmpdir(), 'fukorei-bin');
+const PROJECT_CACHE_DIR = path.resolve(__dirname, '../.cache/bin');
+const TMP_CACHE_DIR = path.join(os.tmpdir(), 'fukorei-bin');
 const REPO_BIN_DIR = path.resolve(__dirname, '../bin');
 
 const pathCheckCache = new Map();
+const warnedEnvKeys = new Set();
+
 let cachedFfmpegPath = null;
 let cachedFfprobePath = null;
-let cachedYtdlpPath = null;
-let ytdlpDownloadPromise = null;
+let cachedYtdlpRunner = null;
+let ytdlpResolvePromise = null;
 
-function isExecutableInPath(cmd, flag = '--version') {
-    const key = `${cmd}:${flag}`;
-    if (pathCheckCache.has(key)) return pathCheckCache.get(key);
-
-    let ok = false;
+function isMuslLinux() {
+    if (process.platform !== 'linux') return false;
     try {
-        const res = spawnSync(cmd, [flag], {
+        const report = process.report?.getReport?.();
+        return !report?.header?.glibcVersionRuntime;
+    } catch {
+        return false;
+    }
+}
+
+function getPlatformTag() {
+    const libc = process.platform === 'linux' ? (isMuslLinux() ? 'musl' : 'glibc') : '';
+    return `${process.platform}/${process.arch}${libc ? ` ${libc}` : ''}`;
+}
+
+function warnOnce(key, message) {
+    if (warnedEnvKeys.has(key)) return;
+    warnedEnvKeys.add(key);
+    console.warn(message);
+}
+
+function isExecutable(cmd, args = ['--version']) {
+    if (!cmd || typeof cmd !== 'string') return false;
+    const argList = Array.isArray(args) ? args : [args];
+    try {
+        const res = spawnSync(cmd, argList, {
             shell: false,
-            timeout: 4000,
+            timeout: 15000,
             stdio: 'ignore',
             windowsHide: true,
         });
-        ok = !res.error && res.status === 0;
+        return !res.error && res.status === 0;
     } catch {
-        ok = false;
+        return false;
     }
+}
 
+function isExecutableCached(cmd, flag = '--version') {
+    const key = `${cmd}:${flag}`;
+    if (pathCheckCache.has(key)) return pathCheckCache.get(key);
+    const ok = isExecutable(cmd, [flag]);
     pathCheckCache.set(key, ok);
     return ok;
 }
@@ -41,32 +68,67 @@ function ensureExecutable(filePath) {
     } catch {}
 }
 
-function resolveStaticPackage(loader) {
+function resolveStaticPackage(loader, flag = '-version') {
     try {
         const p = loader();
         if (typeof p === 'string' && p.length > 0 && fs.existsSync(p)) {
             ensureExecutable(p);
-            return p;
+            if (isExecutable(p, [flag])) {
+                return p;
+            }
         }
     } catch {}
     return null;
 }
 
+function isWritableDir(dirPath) {
+    try {
+        fs.mkdirSync(dirPath, { recursive: true });
+        const probe = path.join(dirPath, `.write-probe-${process.pid}-${Date.now()}`);
+        fs.writeFileSync(probe, 'ok');
+        fs.rmSync(probe, { force: true });
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+function getWritableBinDirs() {
+    const dirs = [];
+    if (isWritableDir(PROJECT_CACHE_DIR)) dirs.push(PROJECT_CACHE_DIR);
+    if (isWritableDir(TMP_CACHE_DIR)) dirs.push(TMP_CACHE_DIR);
+    return dirs.length > 0 ? dirs : [PROJECT_CACHE_DIR];
+}
+
+function getWritableBinDir() {
+    return getWritableBinDirs()[0];
+}
+
 /**
- * Resolve ffmpeg binary path: FFMPEG_PATH env -> system PATH -> ffmpeg-static -> 'ffmpeg'.
+ * Resolve ffmpeg binary path: validated FFMPEG_PATH env -> system PATH -> ffmpeg-static -> 'ffmpeg'.
  */
 function getFfmpegPath() {
-    if (process.env.FFMPEG_PATH && process.env.FFMPEG_PATH.trim()) {
-        return process.env.FFMPEG_PATH.trim();
+    const envVal = process.env.FFMPEG_PATH?.trim();
+    if (envVal) {
+        if (isExecutable(envVal, ['-version'])) {
+            return envVal;
+        }
+        warnOnce(
+            `FFMPEG_PATH:${envVal}`,
+            `⚠️ FFMPEG_PATH="${envVal}" is not executable on ${getPlatformTag()}; falling back automatically.`
+        );
     }
-    if (cachedFfmpegPath) return cachedFfmpegPath;
 
-    if (isExecutableInPath('ffmpeg', '-version')) {
+    if (cachedFfmpegPath && (cachedFfmpegPath === 'ffmpeg' ? isExecutableCached('ffmpeg', '-version') : fs.existsSync(cachedFfmpegPath))) {
+        return cachedFfmpegPath;
+    }
+
+    if (isExecutableCached('ffmpeg', '-version')) {
         cachedFfmpegPath = 'ffmpeg';
         return cachedFfmpegPath;
     }
 
-    const staticBin = resolveStaticPackage(() => require('ffmpeg-static'));
+    const staticBin = resolveStaticPackage(() => require('ffmpeg-static'), '-version');
     if (staticBin) {
         cachedFfmpegPath = staticBin;
         return cachedFfmpegPath;
@@ -76,20 +138,30 @@ function getFfmpegPath() {
 }
 
 /**
- * Resolve ffprobe binary path: FFPROBE_PATH env -> system PATH -> ffprobe-static -> 'ffprobe'.
+ * Resolve ffprobe binary path: validated FFPROBE_PATH env -> system PATH -> ffprobe-static -> 'ffprobe'.
  */
 function getFfprobePath() {
-    if (process.env.FFPROBE_PATH && process.env.FFPROBE_PATH.trim()) {
-        return process.env.FFPROBE_PATH.trim();
+    const envVal = process.env.FFPROBE_PATH?.trim();
+    if (envVal) {
+        if (isExecutable(envVal, ['-version'])) {
+            return envVal;
+        }
+        warnOnce(
+            `FFPROBE_PATH:${envVal}`,
+            `⚠️ FFPROBE_PATH="${envVal}" is not executable on ${getPlatformTag()}; falling back automatically.`
+        );
     }
-    if (cachedFfprobePath) return cachedFfprobePath;
 
-    if (isExecutableInPath('ffprobe', '-version')) {
+    if (cachedFfprobePath && (cachedFfprobePath === 'ffprobe' ? isExecutableCached('ffprobe', '-version') : fs.existsSync(cachedFfprobePath))) {
+        return cachedFfprobePath;
+    }
+
+    if (isExecutableCached('ffprobe', '-version')) {
         cachedFfprobePath = 'ffprobe';
         return cachedFfprobePath;
     }
 
-    const staticBin = resolveStaticPackage(() => require('ffprobe-static').path);
+    const staticBin = resolveStaticPackage(() => require('ffprobe-static').path, '-version');
     if (staticBin) {
         cachedFfprobePath = staticBin;
         return cachedFfprobePath;
@@ -120,7 +192,7 @@ function resolveAbsoluteExecutable(cmdOrPath) {
 
 function ensureSymlinkOrCopy(targetPath, linkPath) {
     try {
-        if (fs.existsSync(linkPath)) {
+        if (fs.existsSync(linkPath) || (() => { try { return fs.lstatSync(linkPath).isSymbolicLink(); } catch { return false; } })()) {
             const stat = fs.lstatSync(linkPath);
             if (stat.isSymbolicLink() && fs.readlinkSync(linkPath) === targetPath) {
                 return;
@@ -143,8 +215,6 @@ function getFfmpegLocationForYtdlp() {
     const ffmpegBin = getFfmpegPath();
     const ffprobeBin = getFfprobePath();
 
-    // If both are already in PATH, still safe to pass dirname of ffmpeg if absolute,
-    // or create a unified directory when static packages live in different folders.
     if (ffmpegBin === 'ffmpeg' && ffprobeBin === 'ffprobe') {
         const absFfmpeg = resolveAbsoluteExecutable('ffmpeg');
         const absFfprobe = resolveAbsoluteExecutable('ffprobe');
@@ -156,25 +226,37 @@ function getFfmpegLocationForYtdlp() {
     const absFfmpeg = resolveAbsoluteExecutable(ffmpegBin);
     const absFfprobe = resolveAbsoluteExecutable(ffprobeBin);
 
-    fs.mkdirSync(CACHE_DIR, { recursive: true });
+    const dir = getWritableBinDir();
+    fs.mkdirSync(dir, { recursive: true });
     const ext = process.platform === 'win32' ? '.exe' : '';
     if (absFfmpeg) {
-        ensureSymlinkOrCopy(absFfmpeg, path.join(CACHE_DIR, `ffmpeg${ext}`));
+        ensureSymlinkOrCopy(absFfmpeg, path.join(dir, `ffmpeg${ext}`));
     }
     if (absFfprobe) {
-        ensureSymlinkOrCopy(absFfprobe, path.join(CACHE_DIR, `ffprobe${ext}`));
+        ensureSymlinkOrCopy(absFfprobe, path.join(dir, `ffprobe${ext}`));
     }
-    return CACHE_DIR;
+    return dir;
 }
 
-function getYtdlpAssetName() {
-    if (process.platform === 'win32') return 'yt-dlp.exe';
-    if (process.platform === 'darwin') return 'yt-dlp_macos';
-    if (process.platform === 'linux') {
-        if (process.arch === 'arm64') return 'yt-dlp_linux_aarch64';
-        return 'yt-dlp_linux';
+function getYtdlpCandidates() {
+    if (process.platform === 'win32') {
+        return ['yt-dlp.exe'];
     }
-    return 'yt-dlp';
+    if (process.platform === 'darwin') {
+        return ['yt-dlp_macos', 'yt-dlp'];
+    }
+    if (process.platform === 'linux') {
+        const musl = isMuslLinux();
+        if (process.arch === 'arm64') {
+            return musl
+                ? ['yt-dlp_musllinux_aarch64', 'yt-dlp_linux_aarch64', 'yt-dlp']
+                : ['yt-dlp_linux_aarch64', 'yt-dlp_musllinux_aarch64', 'yt-dlp'];
+        }
+        return musl
+            ? ['yt-dlp_musllinux', 'yt-dlp_linux', 'yt-dlp']
+            : ['yt-dlp_linux', 'yt-dlp_musllinux', 'yt-dlp'];
+    }
+    return ['yt-dlp'];
 }
 
 function isNonEmptyFile(filePath) {
@@ -186,7 +268,27 @@ function isNonEmptyFile(filePath) {
     }
 }
 
-async function downloadYtdlpBinary(assetName, destPath) {
+function probeYtdlpCandidate(filePath, assetName) {
+    if (!isNonEmptyFile(filePath)) return null;
+    ensureExecutable(filePath);
+
+    if (isExecutable(filePath, ['--version'])) {
+        return { command: filePath, prefixArgs: [], label: filePath };
+    }
+
+    // Pure Python zipapp fallback (requires python3/python on host)
+    if (assetName === 'yt-dlp') {
+        for (const py of ['python3', 'python']) {
+            if (isExecutable(py, [filePath, '--version'])) {
+                return { command: py, prefixArgs: [filePath], label: `${py} ${filePath}` };
+            }
+        }
+    }
+
+    return null;
+}
+
+async function downloadYtdlpAsset(assetName, destPath) {
     const url = `https://github.com/yt-dlp/yt-dlp/releases/latest/download/${assetName}`;
     fs.mkdirSync(path.dirname(destPath), { recursive: true });
     const tmpPath = `${destPath}.tmp-${process.pid}-${Date.now()}`;
@@ -222,76 +324,142 @@ async function downloadYtdlpBinary(assetName, destPath) {
     }
 }
 
-/**
- * Resolve yt-dlp binary path, automatically downloading the official standalone release
- * for the current OS/architecture if not installed in PATH or bin/.
- */
-async function ensureYtdlpPath() {
-    if (process.env.YTDLP_PATH && process.env.YTDLP_PATH.trim()) {
-        return process.env.YTDLP_PATH.trim();
-    }
-
-    if (cachedYtdlpPath) {
-        if (cachedYtdlpPath === 'yt-dlp' || fs.existsSync(cachedYtdlpPath)) {
-            return cachedYtdlpPath;
+async function resolveYtdlpRunner() {
+    // 1. Check validated YTDLP_PATH env override
+    const envVal = process.env.YTDLP_PATH?.trim();
+    if (envVal) {
+        if (isExecutable(envVal, ['--version'])) {
+            return { command: envVal, prefixArgs: [], label: envVal };
         }
-        cachedYtdlpPath = null;
+        warnOnce(
+            `YTDLP_PATH:${envVal}`,
+            `⚠️ YTDLP_PATH="${envVal}" is not executable on ${getPlatformTag()}; falling back automatically.`
+        );
     }
 
-    if (isExecutableInPath('yt-dlp', '--version')) {
-        cachedYtdlpPath = 'yt-dlp';
-        return cachedYtdlpPath;
+    // 2. Cached valid runner
+    if (cachedYtdlpRunner) {
+        const target = cachedYtdlpRunner.prefixArgs[0] || cachedYtdlpRunner.command;
+        if (cachedYtdlpRunner.command === 'yt-dlp' || fs.existsSync(target)) {
+            return cachedYtdlpRunner;
+        }
+        cachedYtdlpRunner = null;
     }
 
-    const assetName = getYtdlpAssetName();
-    const repoCandidate = path.join(REPO_BIN_DIR, assetName);
-    if (isNonEmptyFile(repoCandidate)) {
-        ensureExecutable(repoCandidate);
-        cachedYtdlpPath = repoCandidate;
-        return cachedYtdlpPath;
+    // 3. System yt-dlp in PATH
+    if (isExecutable('yt-dlp', ['--version'])) {
+        cachedYtdlpRunner = { command: 'yt-dlp', prefixArgs: [], label: 'yt-dlp' };
+        return cachedYtdlpRunner;
     }
 
-    const cacheCandidate = path.join(CACHE_DIR, assetName);
-    if (isNonEmptyFile(cacheCandidate)) {
-        ensureExecutable(cacheCandidate);
-        cachedYtdlpPath = cacheCandidate;
-        return cachedYtdlpPath;
+    const candidates = getYtdlpCandidates();
+
+    // 4. Existing binaries in repo bin/, .cache/bin/, or os.tmpdir()/fukorei-bin/
+    const searchDirs = [REPO_BIN_DIR, PROJECT_CACHE_DIR, TMP_CACHE_DIR];
+    for (const dir of searchDirs) {
+        for (const asset of candidates) {
+            const candidatePath = path.join(dir, asset);
+            const runner = probeYtdlpCandidate(candidatePath, asset);
+            if (runner) {
+                cachedYtdlpRunner = runner;
+                return runner;
+            }
+        }
     }
 
-    if (!ytdlpDownloadPromise) {
-        ytdlpDownloadPromise = downloadYtdlpBinary(assetName, cacheCandidate)
-            .then((resolved) => {
-                cachedYtdlpPath = resolved;
-                console.log(`✅ Downloaded standalone ${assetName} to ${resolved}`);
-                return resolved;
-            })
-            .finally(() => {
-                ytdlpDownloadPromise = null;
-            });
+    // 5. Download official standalone release binary (tries candidates + writable dirs)
+    const writableDirs = getWritableBinDirs();
+    const errors = [];
+
+    for (const asset of candidates) {
+        for (const dir of writableDirs) {
+            const destPath = path.join(dir, asset);
+            try {
+                await downloadYtdlpAsset(asset, destPath);
+                const runner = probeYtdlpCandidate(destPath, asset);
+                if (runner) {
+                    cachedYtdlpRunner = runner;
+                    console.log(`✅ Bootstrapped yt-dlp (${asset}) on ${getPlatformTag()} -> ${runner.label}`);
+                    return runner;
+                }
+                errors.push(`${asset} downloaded to ${dir} but failed --version exec check`);
+                try {
+                    fs.rmSync(destPath, { force: true });
+                } catch {}
+            } catch (err) {
+                errors.push(`${asset} (${dir}): ${err?.message || err}`);
+                try {
+                    fs.rmSync(destPath, { force: true });
+                } catch {}
+                // If network/HTTP error on this asset, don't retry same asset in another dir
+                if (err?.isAxiosError || err?.response) {
+                    break;
+                }
+            }
+        }
     }
 
-    return ytdlpDownloadPromise;
+    throw new Error(
+        `[yt-dlp-resolver v2 | ${getPlatformTag()}] unable to obtain working yt-dlp: ${errors.join('; ')}`
+    );
 }
 
 /**
- * Non-blocking startup warm-up so ffmpeg, ffprobe, and yt-dlp are ready before first command.
+ * Resolve a verified runnable yt-dlp command descriptor: { command, prefixArgs, label }.
+ */
+async function ensureYtdlpCommand() {
+    if (cachedYtdlpRunner) {
+        const envVal = process.env.YTDLP_PATH?.trim();
+        if (!envVal || cachedYtdlpRunner.command === envVal) {
+            const target = cachedYtdlpRunner.prefixArgs[0] || cachedYtdlpRunner.command;
+            if (cachedYtdlpRunner.command === 'yt-dlp' || fs.existsSync(target)) {
+                return cachedYtdlpRunner;
+            }
+            cachedYtdlpRunner = null;
+        }
+    }
+
+    if (!ytdlpResolvePromise) {
+        ytdlpResolvePromise = resolveYtdlpRunner().finally(() => {
+            ytdlpResolvePromise = null;
+        });
+    }
+    return ytdlpResolvePromise;
+}
+
+/**
+ * Backwards-compatible helper returning the executable command string.
+ */
+async function ensureYtdlpPath() {
+    const runner = await ensureYtdlpCommand();
+    return runner.command;
+}
+
+/**
+ * Non-blocking startup / postinstall warm-up so yt-dlp, ffmpeg, and ffprobe are ready.
  */
 async function warmupBinaries() {
     const ffmpeg = getFfmpegPath();
     const ffprobe = getFfprobePath();
-    let ytdlp = 'unavailable';
+    let ytdlpLabel = 'unavailable';
     try {
-        ytdlp = await ensureYtdlpPath();
+        const runner = await ensureYtdlpCommand();
+        ytdlpLabel = runner.label;
     } catch (err) {
-        console.warn(`⚠️ Failed to bootstrap yt-dlp on startup: ${err?.message || err}`);
+        console.warn(`⚠️ Failed to bootstrap yt-dlp: ${err?.message || err}`);
     }
-    console.log(`🛠️ Media binaries ready — yt-dlp: ${ytdlp} | ffmpeg: ${ffmpeg} | ffprobe: ${ffprobe}`);
+    console.log(
+        `🛠️ Media binaries ready [${getPlatformTag()}] — yt-dlp: ${ytdlpLabel} | ffmpeg: ${ffmpeg} | ffprobe: ${ffprobe}`
+    );
+    return { ytdlp: ytdlpLabel, ffmpeg, ffprobe };
 }
 
 module.exports = {
     getFfmpegPath,
     getFfprobePath,
     getFfmpegLocationForYtdlp,
+    ensureYtdlpCommand,
     ensureYtdlpPath,
     warmupBinaries,
+    getPlatformTag,
 };

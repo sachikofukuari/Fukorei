@@ -8,7 +8,7 @@ const {
     getFfmpegPath: resolveFfmpegPath,
     getFfprobePath: resolveFfprobePath,
     getFfmpegLocationForYtdlp,
-    ensureYtdlpPath,
+    ensureYtdlpCommand,
 } = require('./binaryResolver');
 
 const PLAYABLE_EXTENSIONS = new Set([
@@ -69,6 +69,13 @@ function runProcess(binary, args, { timeout = 30000, maxBuffer = 8 * 1024 * 1024
             },
             (err, stdout, stderr) => {
                 if (err) {
+                    if (err.code === 'ENOENT') {
+                        const wrapped = new Error(
+                            `spawn ${binary} ENOENT [resolver-v2 | ${process.platform}/${process.arch}]`
+                        );
+                        wrapped.code = 'ENOENT';
+                        return reject(wrapped);
+                    }
                     const stderrText = (stderr || '').toString().trim();
                     const detail = stderrText ? stderrText.slice(-500) : (err.message || 'process failed');
                     const wrapped = new Error(detail);
@@ -232,8 +239,9 @@ function sanitizeFilename(title, ext = '.mp4') {
 }
 
 async function probeMediaInfo(url) {
-    const ytdlpBin = await ensureYtdlpPath();
+    const ytdlp = await ensureYtdlpCommand();
     const args = [
+        ...ytdlp.prefixArgs,
         ...getCookieArgs(),
         ...getYtdlpRuntimeArgs(),
         '--dump-single-json',
@@ -242,7 +250,7 @@ async function probeMediaInfo(url) {
         '--',
         url,
     ];
-    const { stdout } = await runProcess(ytdlpBin, args, { timeout: 25000 });
+    const { stdout } = await runProcess(ytdlp.command, args, { timeout: 25000 });
     let data;
     try {
         data = JSON.parse(stdout);
@@ -369,10 +377,11 @@ async function downloadVideoForDiscord(rawUrl, maxBytes) {
     };
 
     try {
-        const ytdlpBin = await ensureYtdlpPath();
+        const ytdlp = await ensureYtdlpCommand();
         const formatSelector =
             'bestvideo[vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]/best[vcodec^=avc1][ext=mp4]/bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b';
         const args = [
+            ...ytdlp.prefixArgs,
             ...getCookieArgs(),
             ...getYtdlpRuntimeArgs(),
             '--no-playlist',
@@ -389,7 +398,7 @@ async function downloadVideoForDiscord(rawUrl, maxBytes) {
             url,
         ];
 
-        await runProcess(ytdlpBin, args, { timeout: 120000 });
+        await runProcess(ytdlp.command, args, { timeout: 120000 });
         const downloadedPath = await findDownloadedFile(tempDir, 'input.');
         if (!downloadedPath) {
             throw new Error('download completed but output file was not found.');
@@ -462,8 +471,9 @@ async function downloadAudioForDiscord(rawUrl, maxBytes) {
     };
 
     try {
-        const ytdlpBin = await ensureYtdlpPath();
+        const ytdlp = await ensureYtdlpCommand();
         const args = [
+            ...ytdlp.prefixArgs,
             ...getCookieArgs(),
             ...getYtdlpRuntimeArgs(),
             '--no-playlist',
@@ -481,7 +491,7 @@ async function downloadAudioForDiscord(rawUrl, maxBytes) {
             url,
         ];
 
-        await runProcess(ytdlpBin, args, { timeout: 120000 });
+        await runProcess(ytdlp.command, args, { timeout: 120000 });
         const downloadedPath = await findDownloadedFile(tempDir, 'audio.');
         if (!downloadedPath) {
             throw new Error('audio download completed but output file was not found.');
@@ -559,8 +569,9 @@ async function downloadAudioForPlayback(rawUrl) {
     };
 
     try {
-        const ytdlpBin = await ensureYtdlpPath();
+        const ytdlp = await ensureYtdlpCommand();
         const args = [
+            ...ytdlp.prefixArgs,
             ...getCookieArgs(),
             ...getYtdlpRuntimeArgs(),
             '--no-playlist',
@@ -575,7 +586,7 @@ async function downloadAudioForPlayback(rawUrl) {
             url,
         ];
 
-        await runProcess(ytdlpBin, args, { timeout: 120000 });
+        await runProcess(ytdlp.command, args, { timeout: 120000 });
         const downloadedPath = await findDownloadedFile(tempDir, 'track.');
         if (!downloadedPath) {
             throw new Error('download completed but audio track was not found.');

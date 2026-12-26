@@ -5,7 +5,8 @@
   "main": "main.js",
   "scripts": {
     "start": "node main.js",
-    "deploy": "node deploy-commands.js"
+    "deploy": "node deploy-commands.js",
+    "postinstall": "node scripts/bootstrap-ytdlp.js"
   },
   "author": "lunakin",
   "license": "ISC",
