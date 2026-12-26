@@ -11,6 +11,9 @@ const { initTriggers } = require('./utils/triggerManager');
 const { initSettings, isEphemeral } = require('./utils/settingsManager');
 const { initAdminData, isBlacklisted, isCommandDisabled } = require('./utils/adminManager');
 const { initAiMemory } = require('./utils/aiMemoryManager');
+const { initTtsSettings, handleAutoTtsMessage } = require('./utils/ttsManager');
+const { initVoiceEvents, enqueueItem } = require('./utils/voiceManager');
+const { extractPlayableAttachment } = require('./utils/ytdlpHelper');
 const {
     Client,
     GatewayIntentBits,
@@ -81,6 +84,8 @@ client.on(Events.ClientReady, async () => {
     console.log(`✅ Bot is online as ${client.user.tag}!`);
     console.log(`📁 Loaded ${client.commands.size} commands across categories.`);
     client.user.setActivity('your mom', { type: ActivityType.Custom });
+    // Register voice state cleanup/auto-leave listener
+    initVoiceEvents(client);
 
     if (url) {
         try {
@@ -96,6 +101,8 @@ client.on(Events.ClientReady, async () => {
             await initAdminData();
             // Load AI memory caches (threads, user affinity profiles, server vibes)
             await initAiMemory();
+            // Load TTS user settings and guild auto-TTS channels
+            await initTtsSettings();
         } catch (err) {
             console.error('❌ Database connection error:', err);
         }
@@ -152,6 +159,7 @@ client.on(Events.MessageCreate, async (message) => {
     const prefix = prefixes.find(p => message.content.toLowerCase().startsWith(p));
     if (!prefix) {
         if (isUserBlacklisted) return; // Silently ignore triggers for blacklisted users
+        await handleAutoTtsMessage(client, message).catch(err => console.error('Auto-TTS error:', err));
         const args = message.content.trim().split(/ +/g);
         const cmd = client.commands.get('cmdswithoutprfx');
         if (cmd) {
@@ -216,6 +224,42 @@ client.on(Events.InteractionCreate, async (interaction) => {
             console.error('Error sharing message to channel:', err);
         }
         return;
+    }
+
+    // Handle "Play in VC" button clicks on downloaded media attachments
+    if (interaction.isButton() && interaction.customId === 'play_vc_attachment') {
+        const vc = interaction.member?.voice?.channel;
+        if (!interaction.guild || !vc) {
+            return interaction.reply({
+                content: 'you need to join a voice channel first.',
+                ephemeral: true,
+            }).catch(() => {});
+        }
+
+        const att = extractPlayableAttachment(interaction.message);
+        if (!att) {
+            return interaction.reply({
+                content: 'no playable audio/video attachment found on this message.',
+                ephemeral: true,
+            }).catch(() => {});
+        }
+
+        await interaction.deferReply({ ephemeral: true }).catch(() => {});
+        const title = att.name || 'media audio';
+        const res = await enqueueItem(interaction.guild, vc, {
+            type: 'media',
+            title,
+            requestedBy: interaction.user.tag || interaction.user.username,
+            sourceUrl: att.url,
+        });
+
+        const replyText = !res.ok
+            ? (res.error || 'failed to play attachment in voice channel.')
+            : (res.nowPlaying
+                ? `now playing **${title}** in **${vc.name}**.`
+                : `queued **${title}** at position **#${res.position}**.`);
+
+        return interaction.editReply({ content: replyText }).catch(() => {});
     }
 
     if (!interaction.isChatInputCommand()) return;

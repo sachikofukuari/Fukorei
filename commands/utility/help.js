@@ -86,8 +86,23 @@ module.exports = {
                 { name: "f settings (or /settings)", value: "toggle ephemeral replies (only you see)" }
             );
 
+        const helpVoiceMedia = new EmbedBuilder()
+            .setColor("#ddbec3")
+            .setTitle("Voice, TTS & Media Commands")
+            .addFields(
+                { name: "f tts (or /tts)", value: "speak text in VC, set voice/speed/lang, or configure auto-TTS channels (`//` skips auto-TTS)" },
+                { name: "f voices (or /voices)", value: "list available free EN/VI neural TTS voices" },
+                { name: "f download / dl (or /download)", value: "download social media videos (auto-compressed for Discord)" },
+                { name: "f audio / mp3 (or /audio)", value: "download MP3 audio from a social media URL" },
+                { name: "f play / p (or /play)", value: "play audio from a URL or audio/video/voice attachment in your VC" },
+                { name: "f skip / s (or /skip)", value: "skip the currently playing TTS or audio track" },
+                { name: "f stop / clear (or /stop)", value: "stop playback and clear the voice queue" },
+                { name: "f leave / dc (or /leave)", value: "disconnect the bot from the voice channel" },
+                { name: "f queue / q (or /queue)", value: "view the current voice playback queue" }
+            );
+
         await pagination({
-            embeds: [helpMain],
+            embeds: [helpMain, helpVoiceMedia],
             channel: messageOrInteraction.channel,
             interaction: isInteraction ? messageOrInteraction : null,
             author,

@@ -1,0 +1,625 @@
+const { spawn } = require('child_process');
+const { Events, PermissionsBitField } = require('discord.js');
+const {
+    joinVoiceChannel,
+    createAudioPlayer,
+    createAudioResource,
+    AudioPlayerStatus,
+    VoiceConnectionStatus,
+    NoSubscriberBehavior,
+    StreamType,
+    entersState,
+} = require('@discordjs/voice');
+
+const { synthesizeTtsToFile } = require('./ttsManager');
+
+const IDLE_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
+const EMPTY_VC_TIMEOUT_MS = 30 * 1000; // 30 seconds
+
+// Map<guildId, GuildVoiceState>
+const guildStates = new Map();
+let voiceEventsInitialized = false;
+
+function resolveFfmpegPath() {
+    return process.env.FFMPEG_PATH || 'ffmpeg';
+}
+
+function isValidHttpUrl(value) {
+    if (!value || typeof value !== 'string') return false;
+    try {
+        const parsed = new URL(value);
+        return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    } catch {
+        return false;
+    }
+}
+
+function clearTimers(state) {
+    if (state.idleTimer) {
+        clearTimeout(state.idleTimer);
+        state.idleTimer = null;
+    }
+    if (state.emptyTimer) {
+        clearTimeout(state.emptyTimer);
+        state.emptyTimer = null;
+    }
+}
+
+function killFfmpeg(proc) {
+    if (!proc || proc.killed) return;
+    try {
+        proc.kill('SIGKILL');
+    } catch {}
+}
+
+async function safeCleanup(fn) {
+    if (typeof fn !== 'function') return;
+    try {
+        await fn();
+    } catch {}
+}
+
+function scheduleIdleLeave(guildId, state) {
+    if (state.idleTimer) clearTimeout(state.idleTimer);
+    state.idleTimer = setTimeout(() => {
+        const latest = guildStates.get(guildId);
+        if (latest && !latest.processing && !latest.current && latest.queue.length === 0) {
+            leave(guildId);
+        }
+    }, IDLE_TIMEOUT_MS);
+}
+
+function createGuildState(guildId) {
+    const player = createAudioPlayer({
+        behaviors: {
+            noSubscriber: NoSubscriberBehavior.Stop,
+        },
+    });
+
+    const state = {
+        guildId,
+        connection: null,
+        channelId: null,
+        player,
+        queue: [],
+        current: null,
+        currentFfmpeg: null,
+        currentSkipped: false,
+        processing: false,
+        idleTimer: null,
+        emptyTimer: null,
+        destroyed: false,
+    };
+
+    guildStates.set(guildId, state);
+    return state;
+}
+
+function cleanupState(guildId) {
+    const state = guildStates.get(guildId);
+    if (!state) return;
+
+    state.destroyed = true;
+    state.currentSkipped = true;
+    clearTimers(state);
+
+    killFfmpeg(state.currentFfmpeg);
+    state.currentFfmpeg = null;
+
+    const queuedItems = state.queue.splice(0, state.queue.length);
+    for (const item of queuedItems) {
+        safeCleanup(item.cleanup);
+    }
+
+    try {
+        state.player.stop(true);
+    } catch {}
+
+    if (state.connection) {
+        try {
+            if (state.connection.state.status !== VoiceConnectionStatus.Destroyed) {
+                state.connection.destroy();
+            }
+        } catch {}
+        state.connection = null;
+    }
+
+    state.channelId = null;
+    state.current = null;
+    guildStates.delete(guildId);
+}
+
+/**
+ * Register Discord voice state listener to auto-clean on bot kick or empty VC.
+ */
+function initVoiceEvents(client) {
+    if (voiceEventsInitialized) return;
+    voiceEventsInitialized = true;
+
+    client.on(Events.VoiceStateUpdate, (oldState, newState) => {
+        const guild = newState.guild || oldState.guild;
+        if (!guild) return;
+
+        const state = guildStates.get(guild.id);
+        if (!state) return;
+
+        // If the bot itself was disconnected
+        if (oldState.id === client.user?.id) {
+            if (oldState.channelId && !newState.channelId) {
+                cleanupState(guild.id);
+                return;
+            }
+            if (newState.channelId) {
+                state.channelId = newState.channelId;
+            }
+        }
+
+        if (!state.channelId) return;
+        const botChannel = guild.channels.cache.get(state.channelId);
+        if (!botChannel || !botChannel.members) return;
+
+        const humanCount = botChannel.members.filter(m => !m.user.bot).size;
+        if (humanCount === 0) {
+            if (!state.emptyTimer) {
+                state.emptyTimer = setTimeout(() => {
+                    const latest = guildStates.get(guild.id);
+                    if (!latest || !latest.channelId) return;
+                    const ch = guild.channels.cache.get(latest.channelId);
+                    const humansNow = ch?.members ? ch.members.filter(m => !m.user.bot).size : 0;
+                    if (humansNow === 0) {
+                        leave(guild.id);
+                    }
+                }, EMPTY_VC_TIMEOUT_MS);
+            }
+        } else if (state.emptyTimer) {
+            clearTimeout(state.emptyTimer);
+            state.emptyTimer = null;
+        }
+    });
+}
+
+async function connectToChannel(guild, voiceChannel, state) {
+    if (state.connection) {
+        try {
+            if (state.connection.state.status !== VoiceConnectionStatus.Destroyed) {
+                state.connection.destroy();
+            }
+        } catch {}
+        state.connection = null;
+    }
+
+    const connection = joinVoiceChannel({
+        channelId: voiceChannel.id,
+        guildId: guild.id,
+        adapterCreator: guild.voiceAdapterCreator,
+        selfDeaf: true,
+        selfMute: false,
+    });
+
+    connection.on(VoiceConnectionStatus.Disconnected, async () => {
+        try {
+            await Promise.race([
+                entersState(connection, VoiceConnectionStatus.Signalling, 5_000),
+                entersState(connection, VoiceConnectionStatus.Connecting, 5_000),
+            ]);
+        } catch {
+            if (guildStates.get(guild.id)?.connection === connection) {
+                cleanupState(guild.id);
+            } else {
+                try {
+                    if (connection.state.status !== VoiceConnectionStatus.Destroyed) {
+                        connection.destroy();
+                    }
+                } catch {}
+            }
+        }
+    });
+
+    connection.on('error', (err) => {
+        console.error(`Voice connection error in guild ${guild.id}:`, err?.message || err);
+    });
+
+    try {
+        await entersState(connection, VoiceConnectionStatus.Ready, 15_000);
+    } catch (err) {
+        try {
+            if (connection.state.status !== VoiceConnectionStatus.Destroyed) {
+                connection.destroy();
+            }
+        } catch {}
+        throw new Error(`failed to connect to voice channel: ${err?.message || err}`);
+    }
+
+    connection.subscribe(state.player);
+    state.connection = connection;
+    state.channelId = voiceChannel.id;
+}
+
+function playFfmpegStream(state, ffmpegArgs) {
+    return new Promise((resolve) => {
+        const ffmpeg = spawn(resolveFfmpegPath(), ffmpegArgs, {
+            stdio: ['ignore', 'pipe', 'pipe'],
+            windowsHide: true,
+        });
+
+        state.currentFfmpeg = ffmpeg;
+        let stderrBuf = '';
+        let settled = false;
+
+        const finish = (outcome) => {
+            if (settled) return;
+            settled = true;
+            state.player.off(AudioPlayerStatus.Idle, onIdle);
+            state.player.off('error', onPlayerError);
+            killFfmpeg(ffmpeg);
+            if (state.currentFfmpeg === ffmpeg) {
+                state.currentFfmpeg = null;
+            }
+            resolve(outcome);
+        };
+
+        const onIdle = () => {
+            finish({ ok: !state.currentSkipped, skipped: state.currentSkipped });
+        };
+
+        const onPlayerError = (err) => {
+            console.error(`AudioPlayer error in guild ${state.guildId}:`, err?.message || err);
+            finish({ ok: false, skipped: state.currentSkipped, error: err });
+        };
+
+        ffmpeg.stderr.on('data', (chunk) => {
+            if (stderrBuf.length < 1024) {
+                stderrBuf += chunk.toString();
+            }
+        });
+
+        ffmpeg.stdout.on('error', (err) => {
+            if (err && err.code !== 'EPIPE') {
+                console.error(`ffmpeg stdout error in guild ${state.guildId}:`, err.message);
+            }
+        });
+
+        ffmpeg.on('error', (err) => {
+            console.error(`ffmpeg spawn error in guild ${state.guildId}:`, err?.message || err);
+            try {
+                state.player.stop(true);
+            } catch {}
+            finish({ ok: false, skipped: state.currentSkipped, error: err });
+        });
+
+        ffmpeg.on('close', (code) => {
+            if (code && code !== 0 && !state.currentSkipped && stderrBuf.trim()) {
+                console.warn(`ffmpeg exited (${code}) in guild ${state.guildId}: ${stderrBuf.trim().slice(0, 250)}`);
+            }
+        });
+
+        state.player.once(AudioPlayerStatus.Idle, onIdle);
+        state.player.once('error', onPlayerError);
+
+        try {
+            const resource = createAudioResource(ffmpeg.stdout, {
+                inputType: StreamType.Raw,
+            });
+            state.player.play(resource);
+        } catch (err) {
+            finish({ ok: false, skipped: state.currentSkipped, error: err });
+        }
+    });
+}
+
+async function processQueue(guildId) {
+    const state = guildStates.get(guildId);
+    if (!state || state.processing || state.destroyed) return;
+
+    state.processing = true;
+
+    try {
+        while (!state.destroyed && state.queue.length > 0) {
+            if (state.idleTimer) {
+                clearTimeout(state.idleTimer);
+                state.idleTimer = null;
+            }
+
+            const item = state.queue.shift();
+            state.current = item;
+            state.currentSkipped = false;
+
+            if (item.type === 'tts') {
+                let ttsResult = null;
+                let reactedSpeaking = false;
+                try {
+                    ttsResult = await synthesizeTtsToFile({
+                        text: item.text,
+                        voice: item.voice,
+                        lang: item.lang,
+                        speed: item.speed,
+                    });
+
+                    if (state.destroyed || state.currentSkipped) {
+                        continue;
+                    }
+
+                    if (item.message?.react) {
+                        await item.message.react('🗣️').then(() => {
+                            reactedSpeaking = true;
+                        }).catch(() => {});
+                    }
+
+                    const ffmpegArgs = [
+                        '-i',
+                        ttsResult.filePath,
+                        '-analyzeduration',
+                        '0',
+                        '-loglevel',
+                        'error',
+                        '-f',
+                        's16le',
+                        '-ar',
+                        '48000',
+                        '-ac',
+                        '2',
+                        'pipe:1',
+                    ];
+
+                    const outcome = await playFfmpegStream(state, ffmpegArgs);
+
+                    if (reactedSpeaking && item.message?.reactions) {
+                        const botId = item.message.client?.user?.id;
+                        if (botId) {
+                            await item.message.reactions.cache.get('🗣️')?.users?.remove(botId).catch(() => {});
+                        }
+                    }
+
+                    if (outcome.ok && !outcome.skipped && !state.destroyed && item.message?.react) {
+                        await item.message.react('🤐').catch(() => {});
+                    }
+                } catch (err) {
+                    console.error(`TTS playback error in guild ${guildId}:`, err?.message || err);
+                    if (reactedSpeaking && item.message?.reactions) {
+                        const botId = item.message.client?.user?.id;
+                        if (botId) {
+                            await item.message.reactions.cache.get('🗣️')?.users?.remove(botId).catch(() => {});
+                        }
+                    }
+                } finally {
+                    await safeCleanup(ttsResult?.cleanup);
+                    await safeCleanup(item.cleanup);
+                    state.current = null;
+                }
+            } else if (item.type === 'media') {
+                try {
+                    let input = null;
+                    let isRemote = false;
+
+                    if (item.filePath) {
+                        input = item.filePath;
+                    } else if (item.sourceUrl) {
+                        if (!isValidHttpUrl(item.sourceUrl)) {
+                            throw new Error('Invalid media source URL');
+                        }
+                        input = item.sourceUrl;
+                        isRemote = true;
+                    } else {
+                        throw new Error('Media queue item has neither filePath nor sourceUrl');
+                    }
+
+                    const ffmpegArgs = isRemote
+                        ? [
+                            '-reconnect',
+                            '1',
+                            '-reconnect_streamed',
+                            '1',
+                            '-reconnect_delay_max',
+                            '5',
+                            '-i',
+                            input,
+                            '-vn',
+                            '-analyzeduration',
+                            '0',
+                            '-loglevel',
+                            'error',
+                            '-f',
+                            's16le',
+                            '-ar',
+                            '48000',
+                            '-ac',
+                            '2',
+                            'pipe:1',
+                        ]
+                        : [
+                            '-i',
+                            input,
+                            '-vn',
+                            '-analyzeduration',
+                            '0',
+                            '-loglevel',
+                            'error',
+                            '-f',
+                            's16le',
+                            '-ar',
+                            '48000',
+                            '-ac',
+                            '2',
+                            'pipe:1',
+                        ];
+
+                    await playFfmpegStream(state, ffmpegArgs);
+                } catch (err) {
+                    console.error(`Media playback error in guild ${guildId}:`, err?.message || err);
+                } finally {
+                    await safeCleanup(item.cleanup);
+                    state.current = null;
+                }
+            } else {
+                await safeCleanup(item.cleanup);
+                state.current = null;
+            }
+        }
+    } finally {
+        state.processing = false;
+        state.current = null;
+        if (!state.destroyed && guildStates.has(guildId)) {
+            if (state.queue.length > 0) {
+                processQueue(guildId);
+            } else {
+                scheduleIdleLeave(guildId, state);
+            }
+        }
+    }
+}
+
+/**
+ * Enqueue a TTS or media item into the guild's voice playback queue.
+ */
+async function enqueueItem(guild, voiceChannel, item) {
+    if (!guild || !voiceChannel) {
+        return { ok: false, error: 'you need to join a voice channel first.' };
+    }
+
+    const me = guild.members.me;
+    const perms = me ? voiceChannel.permissionsFor(me) : null;
+    if (
+        !perms ||
+        !perms.has(PermissionsBitField.Flags.Connect) ||
+        !perms.has(PermissionsBitField.Flags.Speak)
+    ) {
+        return {
+            ok: false,
+            error: 'i do not have permission to connect and speak in that voice channel.',
+        };
+    }
+
+    let state = guildStates.get(guild.id);
+    if (!state) {
+        state = createGuildState(guild.id);
+    }
+
+    // Check if bot is connected to a different VC in the same guild
+    if (
+        state.connection &&
+        state.connection.state.status !== VoiceConnectionStatus.Destroyed &&
+        state.channelId &&
+        state.channelId !== voiceChannel.id
+    ) {
+        const oldChannel = guild.channels.cache.get(state.channelId);
+        const humanCount = oldChannel?.members
+            ? oldChannel.members.filter(m => !m.user.bot).size
+            : 0;
+        const canMove = !state.processing && !state.current && state.queue.length === 0 && humanCount === 0;
+        if (!canMove) {
+            return { ok: false, error: 'bot is currently busy in another voice channel.' };
+        }
+    }
+
+    clearTimers(state);
+
+    // Join or move to the requested voice channel if needed
+    const needsJoin =
+        !state.connection ||
+        state.connection.state.status === VoiceConnectionStatus.Destroyed ||
+        state.channelId !== voiceChannel.id;
+
+    if (needsJoin) {
+        try {
+            await connectToChannel(guild, voiceChannel, state);
+        } catch (err) {
+            if (!state.processing && state.queue.length === 0) {
+                cleanupState(guild.id);
+            }
+            return { ok: false, error: err.message || 'failed to join voice channel.' };
+        }
+    }
+
+    const nowPlaying = !state.processing && !state.current && state.queue.length === 0;
+    state.queue.push(item);
+    const position = nowPlaying ? 0 : state.queue.length;
+
+    if (!state.processing) {
+        processQueue(guild.id);
+    }
+
+    return { ok: true, position, nowPlaying };
+}
+
+function skip(guildId) {
+    const state = guildStates.get(guildId);
+    if (!state || (!state.current && !state.processing)) {
+        return { ok: false, skippedTitle: null };
+    }
+
+    const skippedTitle = state.current?.title || 'current track';
+    state.currentSkipped = true;
+    killFfmpeg(state.currentFfmpeg);
+    try {
+        state.player.stop(true);
+    } catch {}
+
+    return { ok: true, skippedTitle };
+}
+
+function stop(guildId) {
+    const state = guildStates.get(guildId);
+    if (!state) {
+        return { ok: false, clearedCount: 0 };
+    }
+
+    const queued = state.queue.splice(0, state.queue.length);
+    for (const item of queued) {
+        safeCleanup(item.cleanup);
+    }
+
+    const hadCurrent = Boolean(state.current || state.processing);
+    if (hadCurrent) {
+        state.currentSkipped = true;
+        killFfmpeg(state.currentFfmpeg);
+        try {
+            state.player.stop(true);
+        } catch {}
+    }
+
+    return { ok: hadCurrent || queued.length > 0, clearedCount: queued.length };
+}
+
+function leave(guildId) {
+    const state = guildStates.get(guildId);
+    if (!state) {
+        return { ok: false };
+    }
+    cleanupState(guildId);
+    return { ok: true };
+}
+
+function getQueueState(guildId) {
+    const state = guildStates.get(guildId);
+    if (!state) {
+        return {
+            connected: false,
+            channelId: null,
+            current: null,
+            queue: [],
+            isPlaying: false,
+        };
+    }
+
+    const connected = Boolean(
+        state.connection && state.connection.state.status !== VoiceConnectionStatus.Destroyed
+    );
+
+    return {
+        connected,
+        channelId: state.channelId,
+        current: state.current ? { ...state.current } : null,
+        queue: state.queue.map(item => ({ ...item })),
+        isPlaying: Boolean(state.current || state.processing),
+    };
+}
+
+module.exports = {
+    initVoiceEvents,
+    enqueueItem,
+    skip,
+    stop,
+    leave,
+    getQueueState,
+    resolveFfmpegPath,
+};
