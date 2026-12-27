@@ -94,6 +94,7 @@ module.exports = {
                 { name: "f voices (or /voices)", value: "list available free EN/VI neural TTS voices" },
                 { name: "f download / dl (or /download)", value: "download social media videos (auto-compressed for Discord)" },
                 { name: "f audio / mp3 (or /audio)", value: "download MP3 audio from a social media URL" },
+                { name: "f clip / cut (or /clip)", value: "clip an audio segment (`f clip mm:ss mm:ss [url]` or reply to audio/video/link)" },
                 { name: "f play / p (or /play)", value: "play audio from a URL or audio/video/voice attachment in your VC" },
                 { name: "f skip / s (or /skip)", value: "skip the currently playing TTS or audio track" },
                 { name: "f stop / clear (or /stop)", value: "stop playback and clear the voice queue" },

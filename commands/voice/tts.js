@@ -6,6 +6,8 @@ const {
 } = require('discord.js');
 const { sanitizeTtsText, detectLanguage } = require('../../utils/ttsLangDetect');
 const {
+    VI_VOICES,
+    EN_VOICES,
     resolveVoiceInput,
     getUserTtsSettings,
     updateUserTtsSettings,
@@ -64,6 +66,7 @@ module.exports = {
                     opt.setName('voice')
                         .setDescription('voice alias or Edge neural voice name (see /voices)')
                         .setRequired(true)
+                        .setAutocomplete(true)
                 )
         )
         .addSubcommand(sub =>
@@ -116,6 +119,33 @@ module.exports = {
             sub.setName('settings')
                 .setDescription('view your current TTS settings and server auto-TTS channels')
         ),
+
+    autocomplete: async (interaction) => {
+        try {
+            const lang = interaction.options.getString('language');
+            const focused = String(interaction.options.getFocused() || '').toLowerCase();
+            const pool = lang === 'en'
+                ? Object.values(EN_VOICES)
+                : lang === 'vi'
+                    ? Object.values(VI_VOICES)
+                    : [...Object.values(VI_VOICES), ...Object.values(EN_VOICES)];
+
+            const filtered = pool.filter(v =>
+                v.alias.toLowerCase().includes(focused) ||
+                v.label.toLowerCase().includes(focused) ||
+                v.name.toLowerCase().includes(focused)
+            );
+
+            await interaction.respond(
+                filtered.slice(0, 25).map(v => ({
+                    name: `${v.label} (${v.alias})`.slice(0, 100),
+                    value: v.alias,
+                }))
+            );
+        } catch {
+            await interaction.respond([]).catch(() => {});
+        }
+    },
 
     run: async (client, messageOrInteraction, args = []) => {
         const isInteraction = messageOrInteraction.isChatInputCommand?.() || messageOrInteraction.isCommand?.();

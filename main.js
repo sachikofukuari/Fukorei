@@ -125,8 +125,9 @@ client.on(Events.ClientReady, async () => {
 
         if (commands.length > 0 && process.env.DISCORD_BOT_TOKEN && process.env.CLIENT_ID) {
             const rest = new REST({ version: '10' }).setToken(process.env.DISCORD_BOT_TOKEN);
+            const guildOnly = process.env.DEPLOY_GUILD_ONLY === 'true' && process.env.GUILD_ID;
 
-            if (process.env.GUILD_ID) {
+            if (guildOnly) {
                 // Clear any leftover global commands to prevent duplicates on Discord
                 await rest.put(
                     Routes.applicationCommands(process.env.CLIENT_ID),
@@ -139,12 +140,21 @@ client.on(Events.ClientReady, async () => {
                 );
                 console.log('✅ Slash commands deployed to GUILD!');
             } else {
+                if (process.env.GUILD_ID) {
+                    try {
+                        await rest.put(
+                            Routes.applicationGuildCommands(process.env.CLIENT_ID, process.env.GUILD_ID),
+                            { body: [] }
+                        );
+                    } catch (clearErr) {
+                        console.warn('⚠️ Failed to clear stale guild slash commands:', clearErr?.message || clearErr);
+                    }
+                }
                 await rest.put(
                     Routes.applicationCommands(process.env.CLIENT_ID),
                     { body: commands }
                 );
-                console.log('✅ Slash commands deployed GLOBAL (all servers)!');
-                console.log('⚠️ Note: Global deployment can take up to 1 hour to propagate across Discord.');
+                console.log(`✅ Slash commands deployed GLOBAL (${commands.length} commands across all servers)!`);
             }
         }
     } catch (error) {
@@ -206,6 +216,14 @@ client.on(Events.InteractionCreate, async (interaction) => {
                 content: 'you are blacklisted from using this bot.',
                 ephemeral: true,
             }).catch(() => {});
+        }
+        return;
+    }
+
+    if (interaction.isAutocomplete()) {
+        const cmd = client.commands.get(interaction.commandName);
+        if (cmd && typeof cmd.autocomplete === 'function') {
+            await cmd.autocomplete(interaction).catch(() => {});
         }
         return;
     }

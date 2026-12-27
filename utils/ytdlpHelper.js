@@ -5,6 +5,7 @@ const net = require('net');
 const dns = require('dns');
 const crypto = require('crypto');
 const { execFile } = require('child_process');
+const axios = require('axios');
 const {
     getFfmpegPath: resolveFfmpegPath,
     getFfprobePath: resolveFfprobePath,
@@ -717,6 +718,374 @@ async function downloadAudioForPlayback(rawUrl) {
     }
 }
 
+function parseTimestampToSeconds(raw) {
+    if (typeof raw === 'number') {
+        if (!Number.isFinite(raw) || raw < 0) return null;
+        return Math.round(raw * 1000) / 1000;
+    }
+    if (typeof raw !== 'string') return null;
+    const str = raw.trim();
+    if (!str) return null;
+
+    if (!str.includes(':')) {
+        if (!/^\d+(?:\.\d+)?$/.test(str)) return null;
+        const sec = Number(str);
+        if (!Number.isFinite(sec) || sec < 0) return null;
+        return Math.round(sec * 1000) / 1000;
+    }
+
+    const parts = str.split(':');
+    if (parts.length === 2) {
+        const [mm, ss] = parts;
+        if (!/^\d+$/.test(mm) || !/^\d+(?:\.\d+)?$/.test(ss)) return null;
+        const m = Number(mm);
+        const s = Number(ss);
+        if (!Number.isFinite(m) || !Number.isFinite(s) || s >= 60) return null;
+        return Math.round((m * 60 + s) * 1000) / 1000;
+    }
+    if (parts.length === 3) {
+        const [hh, mm, ss] = parts;
+        if (!/^\d+$/.test(hh) || !/^\d+$/.test(mm) || !/^\d+(?:\.\d+)?$/.test(ss)) return null;
+        const h = Number(hh);
+        const m = Number(mm);
+        const s = Number(ss);
+        if (!Number.isFinite(h) || !Number.isFinite(m) || !Number.isFinite(s) || m >= 60 || s >= 60) return null;
+        return Math.round((h * 3600 + m * 60 + s) * 1000) / 1000;
+    }
+    return null;
+}
+
+function formatSecondsToTimestamp(sec) {
+    const safe = Math.max(0, Number(sec) || 0);
+    const rounded = Math.round(safe * 10) / 10;
+    const whole = Math.floor(rounded);
+    const frac = Math.round((rounded - whole) * 10);
+    const hours = Math.floor(whole / 3600);
+    const mins = Math.floor((whole % 3600) / 60);
+    const secs = whole % 60;
+    const fracStr = frac > 0 ? `.${frac}` : '';
+    if (hours > 0) {
+        return `${hours}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}${fracStr}`;
+    }
+    return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}${fracStr}`;
+}
+
+function parseClipRangeArgs(args) {
+    const tokens = Array.isArray(args) ? args.map(t => String(t).trim()).filter(Boolean) : [];
+    const timestamps = [];
+    const remaining = [];
+
+    for (const tok of tokens) {
+        if (/^https?:\/\//i.test(tok)) {
+            remaining.push(tok);
+            continue;
+        }
+
+        if (timestamps.length === 0 && tok.includes('-')) {
+            const parts = tok.split('-');
+            if (parts.length === 2) {
+                const a = parseTimestampToSeconds(parts[0]);
+                const b = parseTimestampToSeconds(parts[1]);
+                if (a !== null && b !== null) {
+                    timestamps.push(a, b);
+                    continue;
+                }
+            }
+        }
+
+        if (timestamps.length < 2) {
+            const parsed = parseTimestampToSeconds(tok);
+            if (parsed !== null) {
+                timestamps.push(parsed);
+                continue;
+            }
+        }
+
+        remaining.push(tok);
+    }
+
+    if (timestamps.length < 2) {
+        return { ok: false, error: 'usage: `f clip <start> <end> [url]` (e.g. `f clip 0:10 0:35`)' };
+    }
+
+    const [startSec, endSec] = timestamps;
+    if (endSec <= startSec) {
+        return { ok: false, error: 'end time must be after start time.' };
+    }
+
+    return {
+        ok: true,
+        startSec,
+        endSec,
+        remainingText: remaining.join(' '),
+    };
+}
+
+async function cutAudioFileToMp3(inputPath, tempDir, { startSec, endSec, maxBytes, alreadyTrimmed = false }) {
+    const clipDuration = Math.max(endSec - startSec, 0.1);
+    const probed = await probeMediaFile(inputPath);
+
+    if (!alreadyTrimmed && probed.duration > 0 && startSec >= probed.duration) {
+        throw new Error(
+            `start time (${formatSecondsToTimestamp(startSec)}) is past the end of the media (${formatSecondsToTimestamp(probed.duration)}).`
+        );
+    }
+
+    const effectiveDuration = (!alreadyTrimmed && probed.duration > 0)
+        ? Math.min(clipDuration, Math.max(probed.duration - startSec, 0.1))
+        : clipDuration;
+
+    const kbps = Math.min(192, Math.max(32, Math.floor((maxBytes * 8 * 0.88) / effectiveDuration / 1000)));
+    let outPath = path.join(tempDir, 'clip.mp3');
+    const buildArgs = (bitrateKbps, targetPath) => [
+        '-y',
+        '-i',
+        inputPath,
+        ...(alreadyTrimmed ? [] : ['-ss', String(startSec)]),
+        '-t',
+        String(effectiveDuration),
+        '-vn',
+        '-acodec',
+        'libmp3lame',
+        '-b:a',
+        `${bitrateKbps}k`,
+        targetPath,
+    ];
+
+    await runProcess(getFfmpegPath(), buildArgs(kbps, outPath), { timeout: 180000 });
+    let stat = await fs.promises.stat(outPath);
+
+    if (stat.size > maxBytes) {
+        const tightKbps = Math.max(32, Math.floor((maxBytes * 8 * 0.80) / effectiveDuration / 1000));
+        outPath = path.join(tempDir, 'clip-tight.mp3');
+        await runProcess(getFfmpegPath(), buildArgs(tightKbps, outPath), { timeout: 180000 });
+        stat = await fs.promises.stat(outPath);
+        if (stat.size > maxBytes) {
+            throw new Error(
+                `clipped audio could not be compressed under the ${(maxBytes / (1024 * 1024)).toFixed(1)}MB upload limit.`
+            );
+        }
+    }
+
+    const outProbed = await probeMediaFile(outPath);
+    return {
+        filePath: outPath,
+        sizeBytes: stat.size,
+        duration: outProbed.duration || effectiveDuration,
+    };
+}
+
+async function clipAudioFromAttachment(attachment, startSec, endSec, maxBytes) {
+    if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || endSec <= startSec) {
+        throw new Error('end time must be after start time.');
+    }
+    if (endSec - startSec > 1800) {
+        throw new Error('clip length cannot exceed 30 minutes.');
+    }
+
+    const validation = await validateMediaUrl(attachment?.url);
+    if (!validation.ok) {
+        throw new Error(validation.error);
+    }
+
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'fukorei-clip-'));
+    const cleanup = async () => {
+        await fs.promises.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    };
+
+    try {
+        const attName = attachment.name || 'audio';
+        const rawExt = path.extname(attName).toLowerCase();
+        const safeExt = /^\.[a-z0-9]{1,8}$/i.test(rawExt) ? rawExt : '.bin';
+        const baseName = (rawExt ? attName.slice(0, -rawExt.length) : attName) || 'audio';
+        const inputPath = path.join(tempDir, `input${safeExt}`);
+
+        const maxDownloadBytes = 100 * 1024 * 1024;
+        const response = await axios.get(validation.url, {
+            responseType: 'stream',
+            timeout: 60000,
+            maxRedirects: 5,
+        });
+
+        await new Promise((resolve, reject) => {
+            let downloaded = 0;
+            let settled = false;
+            const writer = fs.createWriteStream(inputPath);
+            const fail = (err) => {
+                if (settled) return;
+                settled = true;
+                response.data.destroy();
+                writer.destroy();
+                reject(err);
+            };
+            response.data.on('data', (chunk) => {
+                downloaded += chunk.length;
+                if (downloaded > maxDownloadBytes) {
+                    fail(new Error('attachment exceeds the 100MB download limit.'));
+                }
+            });
+            response.data.on('error', fail);
+            writer.on('error', fail);
+            writer.on('finish', () => {
+                if (!settled) {
+                    settled = true;
+                    resolve();
+                }
+            });
+            response.data.pipe(writer);
+        });
+
+        const cut = await cutAudioFileToMp3(inputPath, tempDir, {
+            startSec,
+            endSec,
+            maxBytes,
+            alreadyTrimmed: false,
+        });
+
+        const actualEndSec = Math.round((startSec + cut.duration) * 1000) / 1000;
+        const startTag = formatSecondsToTimestamp(startSec).replace(/:/g, '.');
+        const endTag = formatSecondsToTimestamp(actualEndSec).replace(/:/g, '.');
+        const filename = sanitizeFilename(`${baseName} [${startTag}-${endTag}]`, '.mp3');
+
+        return {
+            filePath: cut.filePath,
+            filename,
+            title: baseName,
+            startSec,
+            endSec: actualEndSec,
+            duration: cut.duration,
+            sizeBytes: cut.sizeBytes,
+            cleanup,
+        };
+    } catch (err) {
+        await cleanup();
+        throw err;
+    }
+}
+
+async function clipAudioFromUrl(rawUrl, startSec, endSec, maxBytes) {
+    if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || endSec <= startSec) {
+        throw new Error('end time must be after start time.');
+    }
+    if (endSec - startSec > 1800) {
+        throw new Error('clip length cannot exceed 30 minutes.');
+    }
+
+    const validation = await validateMediaUrl(rawUrl);
+    if (!validation.ok) {
+        throw new Error(validation.error);
+    }
+    const url = validation.url;
+
+    const info = await probeMediaInfo(url);
+    if (info.isLive) {
+        throw new Error('live streams cannot be clipped.');
+    }
+    if (info.duration > 10800) {
+        throw new Error('media is longer than 3 hours.');
+    }
+    if (info.duration > 0 && startSec >= info.duration) {
+        throw new Error(
+            `start time (${formatSecondsToTimestamp(startSec)}) is past the end of the media (${formatSecondsToTimestamp(info.duration)}).`
+        );
+    }
+
+    const effectiveEnd = info.duration > 0 ? Math.min(endSec, info.duration) : endSec;
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'fukorei-clip-'));
+    const cleanup = async () => {
+        await fs.promises.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    };
+
+    try {
+        const ytdlp = await ensureYtdlpCommand();
+        let cut = null;
+
+        if (info.duration > 600) {
+            try {
+                const sectionArgs = [
+                    ...ytdlp.prefixArgs,
+                    ...getCookieArgs(),
+                    ...getYtdlpRuntimeArgs(),
+                    '--no-playlist',
+                    '--no-warnings',
+                    '--max-filesize',
+                    '150M',
+                    '-f',
+                    'bestaudio/best',
+                    '--download-sections',
+                    `*${startSec}-${effectiveEnd}`,
+                    '-o',
+                    path.join(tempDir, 'section.%(ext)s'),
+                    '--',
+                    url,
+                ];
+                await runProcess(ytdlp.command, sectionArgs, { timeout: 180000 });
+                const sectionPath = await findDownloadedFile(tempDir, 'section.');
+                if (!sectionPath) {
+                    throw new Error('section download completed but audio file was not found.');
+                }
+                cut = await cutAudioFileToMp3(sectionPath, tempDir, {
+                    startSec,
+                    endSec: effectiveEnd,
+                    maxBytes,
+                    alreadyTrimmed: true,
+                });
+            } catch (sectionErr) {
+                if (info.duration > 1800) {
+                    throw sectionErr;
+                }
+            }
+        }
+
+        if (!cut) {
+            const fullArgs = [
+                ...ytdlp.prefixArgs,
+                ...getCookieArgs(),
+                ...getYtdlpRuntimeArgs(),
+                '--no-playlist',
+                '--no-warnings',
+                '--max-filesize',
+                '150M',
+                '-f',
+                'bestaudio/best',
+                '-o',
+                path.join(tempDir, 'track.%(ext)s'),
+                '--',
+                url,
+            ];
+            await runProcess(ytdlp.command, fullArgs, { timeout: 180000 });
+            const trackPath = await findDownloadedFile(tempDir, 'track.');
+            if (!trackPath) {
+                throw new Error('download completed but audio track was not found.');
+            }
+            cut = await cutAudioFileToMp3(trackPath, tempDir, {
+                startSec,
+                endSec: effectiveEnd,
+                maxBytes,
+                alreadyTrimmed: false,
+            });
+        }
+
+        const startTag = formatSecondsToTimestamp(startSec).replace(/:/g, '.');
+        const endTag = formatSecondsToTimestamp(effectiveEnd).replace(/:/g, '.');
+        const filename = sanitizeFilename(`${info.title} [${startTag}-${endTag}]`, '.mp3');
+
+        return {
+            filePath: cut.filePath,
+            filename,
+            title: info.title,
+            startSec,
+            endSec: effectiveEnd,
+            duration: cut.duration,
+            sizeBytes: cut.sizeBytes,
+            cleanup,
+        };
+    } catch (err) {
+        await cleanup();
+        throw err;
+    }
+}
+
 module.exports = {
     getYtdlpPath,
     getFfmpegPath,
@@ -736,4 +1105,10 @@ module.exports = {
     downloadAudioForDiscord,
     downloadAudioForPlayback,
     sanitizeFilename,
+    parseTimestampToSeconds,
+    formatSecondsToTimestamp,
+    parseClipRangeArgs,
+    cutAudioFileToMp3,
+    clipAudioFromAttachment,
+    clipAudioFromUrl,
 };
