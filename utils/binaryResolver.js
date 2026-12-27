@@ -19,6 +19,7 @@ let cachedFfmpegPath = null;
 let cachedFfprobePath = null;
 let cachedYtdlpRunner = null;
 let ytdlpResolvePromise = null;
+let cachedPythonCmd = undefined;
 
 function isMuslLinux() {
     if (process.platform !== 'linux') return false;
@@ -314,6 +315,218 @@ function getFfmpegLocationForYtdlp() {
     return dir;
 }
 
+function findCompatiblePython() {
+    if (cachedPythonCmd !== undefined) return cachedPythonCmd;
+    for (const py of ['python3', 'python']) {
+        try {
+            const res = spawnSync(
+                py,
+                ['-c', 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)'],
+                {
+                    shell: false,
+                    timeout: 4000,
+                    stdio: 'ignore',
+                    windowsHide: true,
+                }
+            );
+            if (!res.error && res.status === 0) {
+                cachedPythonCmd = py;
+                return cachedPythonCmd;
+            }
+        } catch {}
+    }
+    cachedPythonCmd = null;
+    return null;
+}
+
+function extractZipWithYauzl(zipPath, destDir) {
+    const yauzl = require('yauzl');
+    const rootDir = path.resolve(destDir);
+
+    return new Promise((resolve, reject) => {
+        yauzl.open(zipPath, { lazyEntries: true }, (openErr, zipfile) => {
+            if (openErr || !zipfile) {
+                return reject(openErr || new Error('failed to open zip archive'));
+            }
+
+            let settled = false;
+            const fail = (err) => {
+                if (settled) return;
+                settled = true;
+                try {
+                    zipfile.close();
+                } catch {}
+                reject(err);
+            };
+            const done = () => {
+                if (settled) return;
+                settled = true;
+                resolve();
+            };
+
+            zipfile.on('error', fail);
+            zipfile.on('end', done);
+
+            zipfile.on('entry', (entry) => {
+                if (settled) return;
+                const name = entry.fileName || '';
+                if (
+                    name.includes('\0') ||
+                    path.isAbsolute(name) ||
+                    name.startsWith('/') ||
+                    name.startsWith('\\') ||
+                    /^[a-zA-Z]:/.test(name)
+                ) {
+                    return fail(new Error(`zip-slip path traversal detected: ${name}`));
+                }
+
+                const entryPath = path.resolve(rootDir, name);
+                if (entryPath !== rootDir && !entryPath.startsWith(rootDir + path.sep)) {
+                    return fail(new Error(`zip-slip path traversal detected: ${name}`));
+                }
+
+                const mode = (entry.externalFileAttributes >>> 16) & 0o177777;
+
+                if (name.endsWith('/')) {
+                    try {
+                        fs.mkdirSync(entryPath, { recursive: true });
+                    } catch (err) {
+                        return fail(err);
+                    }
+                    zipfile.readEntry();
+                    return;
+                }
+
+                if ((mode & 0o170000) === 0o120000) {
+                    zipfile.openReadStream(entry, (streamErr, readStream) => {
+                        if (streamErr || !readStream) {
+                            return fail(streamErr || new Error('failed to read symlink entry'));
+                        }
+                        const chunks = [];
+                        readStream.on('data', (c) => chunks.push(c));
+                        readStream.on('error', fail);
+                        readStream.on('end', () => {
+                            if (settled) return;
+                            try {
+                                const linkTarget = Buffer.concat(chunks).toString('utf8');
+                                if (linkTarget.includes('\0')) {
+                                    return fail(new Error('unsafe symlink traversal in zip archive'));
+                                }
+                                const resolvedTarget = path.resolve(path.dirname(entryPath), linkTarget);
+                                if (resolvedTarget !== rootDir && !resolvedTarget.startsWith(rootDir + path.sep)) {
+                                    return fail(new Error('unsafe symlink traversal in zip archive'));
+                                }
+                                fs.mkdirSync(path.dirname(entryPath), { recursive: true });
+                                try {
+                                    fs.rmSync(entryPath, { recursive: true, force: true });
+                                } catch {}
+                                fs.symlinkSync(linkTarget, entryPath);
+                                zipfile.readEntry();
+                            } catch (err) {
+                                fail(err);
+                            }
+                        });
+                    });
+                    return;
+                }
+
+                try {
+                    fs.mkdirSync(path.dirname(entryPath), { recursive: true });
+                } catch (err) {
+                    return fail(err);
+                }
+
+                zipfile.openReadStream(entry, (streamErr, readStream) => {
+                    if (streamErr || !readStream) {
+                        return fail(streamErr || new Error('failed to read zip entry'));
+                    }
+                    const writeStream = fs.createWriteStream(entryPath);
+                    readStream.on('error', fail);
+                    writeStream.on('error', fail);
+                    writeStream.on('finish', () => {
+                        if (settled) return;
+                        if (process.platform !== 'win32' && (mode & 0o111)) {
+                            try {
+                                fs.chmodSync(entryPath, mode & 0o777);
+                            } catch {}
+                        }
+                        zipfile.readEntry();
+                    });
+                    readStream.pipe(writeStream);
+                });
+            });
+
+            zipfile.readEntry();
+        });
+    });
+}
+
+async function extractZipArchive(zipPath, destDir) {
+    fs.rmSync(destDir, { recursive: true, force: true });
+    fs.mkdirSync(destDir, { recursive: true });
+
+    if (process.platform !== 'win32') {
+        try {
+            const res = spawnSync('unzip', ['-q', '-o', zipPath, '-d', destDir], {
+                shell: false,
+                timeout: 60000,
+                stdio: 'ignore',
+                windowsHide: true,
+            });
+            if (!res.error && res.status === 0) {
+                return;
+            }
+        } catch {}
+        // Clean up any partial extraction before falling back to yauzl
+        fs.rmSync(destDir, { recursive: true, force: true });
+        fs.mkdirSync(destDir, { recursive: true });
+    }
+
+    await extractZipWithYauzl(zipPath, destDir);
+}
+
+const ONEDIR_CANDIDATE_BASENAMES = [
+    'yt-dlp_linux',
+    'yt-dlp_linux_aarch64',
+    'yt-dlp_musllinux',
+    'yt-dlp_musllinux_aarch64',
+    'yt-dlp_macos',
+    'yt-dlp.exe',
+    'yt-dlp',
+];
+
+function findExecutableInOnedir(dirPath) {
+    if (!dirPath || !fs.existsSync(dirPath)) return null;
+    const dirsToSearch = [dirPath];
+    try {
+        const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+        for (const ent of entries) {
+            if (ent.isDirectory()) {
+                dirsToSearch.push(path.join(dirPath, ent.name));
+            }
+        }
+    } catch {
+        return null;
+    }
+
+    for (const dir of dirsToSearch) {
+        for (const base of ONEDIR_CANDIDATE_BASENAMES) {
+            const candidate = path.join(dir, base);
+            try {
+                const stat = fs.statSync(candidate);
+                if (!stat.isFile()) continue;
+            } catch {
+                continue;
+            }
+            ensureExecutable(candidate);
+            if (isExecutable(candidate, ['--version'])) {
+                return { command: candidate, prefixArgs: [], label: candidate };
+            }
+        }
+    }
+    return null;
+}
+
 function getYtdlpCandidates() {
     if (process.platform === 'win32') {
         return ['yt-dlp.exe'];
@@ -333,6 +546,42 @@ function getYtdlpCandidates() {
             : ['yt-dlp_linux', 'yt-dlp_musllinux', 'yt-dlp'];
     }
     return ['yt-dlp'];
+}
+
+function getYtdlpBootstrapPlan() {
+    const plan = [];
+    const hasZipapp = process.platform !== 'win32' && Boolean(findCompatiblePython());
+    if (hasZipapp) {
+        plan.push({ kind: 'zipapp', asset: 'yt-dlp' });
+    }
+
+    let onedirAssets = [];
+    if (process.platform === 'win32') {
+        onedirAssets = ['yt-dlp_win.zip'];
+    } else if (process.platform === 'darwin') {
+        onedirAssets = ['yt-dlp_macos.zip'];
+    } else if (process.platform === 'linux') {
+        const musl = isMuslLinux();
+        if (process.arch === 'arm64') {
+            onedirAssets = musl
+                ? ['yt-dlp_musllinux_aarch64.zip', 'yt-dlp_linux_aarch64.zip']
+                : ['yt-dlp_linux_aarch64.zip', 'yt-dlp_musllinux_aarch64.zip'];
+        } else {
+            onedirAssets = musl
+                ? ['yt-dlp_musllinux.zip', 'yt-dlp_linux.zip']
+                : ['yt-dlp_linux.zip', 'yt-dlp_musllinux.zip'];
+        }
+    }
+    for (const asset of onedirAssets) {
+        plan.push({ kind: 'onedir', asset });
+    }
+
+    for (const asset of getYtdlpCandidates()) {
+        if (hasZipapp && asset === 'yt-dlp') continue;
+        plan.push({ kind: 'onefile', asset });
+    }
+
+    return plan;
 }
 
 function isNonEmptyFile(filePath) {
@@ -428,34 +677,93 @@ async function resolveYtdlpRunner() {
         return cachedYtdlpRunner;
     }
 
-    const candidates = getYtdlpCandidates();
+    const plan = getYtdlpBootstrapPlan();
 
-    // 4. Existing binaries in repo bin/, .cache/bin/, or os.tmpdir()/fukorei-bin/
+    // 4. Existing fast cached artifacts (zipapp / onedir) in priority order.
+    // Remember any old cached onefile ONLY as a fallback if bootstrapping zipapp/onedir fails (e.g. offline).
     const searchDirs = [REPO_BIN_DIR, PROJECT_CACHE_DIR, TMP_CACHE_DIR];
-    for (const dir of searchDirs) {
-        for (const asset of candidates) {
-            const candidatePath = path.join(dir, asset);
-            const runner = probeYtdlpCandidate(candidatePath, asset);
+    let fallbackOnefile = null;
+    for (const step of plan) {
+        if (step.kind === 'onefile') continue;
+        for (const dir of searchDirs) {
+            let runner = null;
+            if (step.kind === 'zipapp') {
+                runner = probeYtdlpCandidate(path.join(dir, 'yt-dlp'), 'yt-dlp');
+            } else if (step.kind === 'onedir') {
+                const onedirName = `onedir-${step.asset.replace(/\.zip$/i, '')}`;
+                runner = findExecutableInOnedir(path.join(dir, onedirName));
+            }
             if (runner) {
                 cachedYtdlpRunner = runner;
                 return runner;
             }
         }
     }
+    for (const step of plan) {
+        if (step.kind !== 'onefile') continue;
+        for (const dir of searchDirs) {
+            const runner = probeYtdlpCandidate(path.join(dir, step.asset), step.asset);
+            if (runner) {
+                fallbackOnefile = runner;
+                break;
+            }
+        }
+        if (fallbackOnefile) break;
+    }
 
-    // 5. Download official standalone release binary (tries candidates + writable dirs)
+    // 5. Download & bootstrap following getYtdlpBootstrapPlan() order into writable dirs
+    // (skip onefile downloads if a working cached onefile already exists)
     const writableDirs = getWritableBinDirs();
     const errors = [];
 
-    for (const asset of candidates) {
+    for (const step of plan) {
+        const { kind, asset } = step;
+        if (kind === 'onefile' && fallbackOnefile) {
+            continue;
+        }
         for (const dir of writableDirs) {
+            if (kind === 'onedir') {
+                const zipPath = path.join(dir, `${asset}.dl-${process.pid}`);
+                const tmpExtractDir = path.join(dir, `onedir-tmp-${process.pid}`);
+                const finalDir = path.join(dir, `onedir-${asset.replace(/\.zip$/i, '')}`);
+                try {
+                    await downloadYtdlpAsset(asset, zipPath);
+                    await extractZipArchive(zipPath, tmpExtractDir);
+                    fs.rmSync(finalDir, { recursive: true, force: true });
+                    fs.renameSync(tmpExtractDir, finalDir);
+                    const runner = findExecutableInOnedir(finalDir);
+                    if (runner) {
+                        cachedYtdlpRunner = runner;
+                        console.log(`✅ Bootstrapped yt-dlp (${kind}:${asset}) on ${getPlatformTag()} -> ${runner.label}`);
+                        return runner;
+                    }
+                    errors.push(`${asset} extracted to ${finalDir} but failed --version exec check`);
+                    try {
+                        fs.rmSync(finalDir, { recursive: true, force: true });
+                    } catch {}
+                } catch (err) {
+                    errors.push(`${asset} (${dir}): ${err?.message || err}`);
+                    if (err?.isAxiosError || err?.response) {
+                        break;
+                    }
+                } finally {
+                    try {
+                        fs.rmSync(zipPath, { force: true });
+                    } catch {}
+                    try {
+                        fs.rmSync(tmpExtractDir, { recursive: true, force: true });
+                    } catch {}
+                }
+                continue;
+            }
+
             const destPath = path.join(dir, asset);
             try {
                 await downloadYtdlpAsset(asset, destPath);
                 const runner = probeYtdlpCandidate(destPath, asset);
                 if (runner) {
                     cachedYtdlpRunner = runner;
-                    console.log(`✅ Bootstrapped yt-dlp (${asset}) on ${getPlatformTag()} -> ${runner.label}`);
+                    console.log(`✅ Bootstrapped yt-dlp (${kind}:${asset}) on ${getPlatformTag()} -> ${runner.label}`);
                     return runner;
                 }
                 errors.push(`${asset} downloaded to ${dir} but failed --version exec check`);
@@ -473,6 +781,12 @@ async function resolveYtdlpRunner() {
                 }
             }
         }
+    }
+
+    if (fallbackOnefile) {
+        console.warn(`⚠️ Using cached onefile yt-dlp fallback (${fallbackOnefile.label}): ${errors.join('; ')}`);
+        cachedYtdlpRunner = fallbackOnefile;
+        return fallbackOnefile;
     }
 
     throw new Error(
@@ -548,4 +862,6 @@ module.exports = {
     ensureYtdlpPath,
     warmupBinaries,
     getPlatformTag,
+    findCompatiblePython,
+    extractZipArchive,
 };

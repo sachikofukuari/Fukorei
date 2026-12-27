@@ -874,6 +874,50 @@ function sanitizeHttpHeaders(headersObj) {
     return lines.length ? `${lines.join('\r\n')}\r\n` : '';
 }
 
+const STREAM_CACHE_TTL_MS = 20 * 60 * 1000;
+const STREAM_CACHE_MAX_ENTRIES = 100;
+const streamResolveCache = new Map();
+
+function getCachedStreamInfo(url) {
+    const entry = streamResolveCache.get(url);
+    if (!entry) return null;
+    if (Date.now() - entry.cachedAt > STREAM_CACHE_TTL_MS) {
+        streamResolveCache.delete(url);
+        return null;
+    }
+    streamResolveCache.delete(url);
+    streamResolveCache.set(url, entry);
+    return {
+        ...entry.value,
+        headers: { ...(entry.value.headers || {}) },
+    };
+}
+
+function setCachedStreamInfo(url, value) {
+    if (!url || !value) return;
+    streamResolveCache.delete(url);
+    streamResolveCache.set(url, {
+        value: {
+            ...value,
+            headers: { ...(value.headers || {}) },
+        },
+        cachedAt: Date.now(),
+    });
+    while (streamResolveCache.size > STREAM_CACHE_MAX_ENTRIES) {
+        const oldestKey = streamResolveCache.keys().next().value;
+        streamResolveCache.delete(oldestKey);
+    }
+}
+
+function evictCachedStreamInfo(url) {
+    if (!url) return;
+    streamResolveCache.delete(url);
+}
+
+function clearStreamResolveCache() {
+    streamResolveCache.clear();
+}
+
 /**
  * Resolve a direct audio/livestream URL for zero-disk voice playback.
  */
@@ -904,7 +948,13 @@ async function resolveStreamForPlayback(rawUrl) {
             isLive: /\.(m3u8|pls)$/i.test(pathname),
             headers: {},
             direct: true,
+            cached: false,
         };
+    }
+
+    const cached = getCachedStreamInfo(validation.url);
+    if (cached) {
+        return { ...cached, cached: true };
     }
 
     const ytdlp = await ensureYtdlpCommand();
@@ -958,16 +1008,23 @@ async function resolveStreamForPlayback(rawUrl) {
     const headers = headersRaw && typeof headersRaw === 'object' && !Array.isArray(headersRaw)
         ? headersRaw
         : {};
+    const isLive = isLiveRaw === true || String(isLiveRaw).toLowerCase() === 'true';
 
-    return {
+    const resolved = {
         title: typeof titleRaw === 'string' && titleRaw.trim() ? titleRaw.trim() : 'audio stream',
         streamUrl: validStream.url,
         originalUrl: validation.url,
         duration: Number.isFinite(durationNum) && durationNum > 0 ? durationNum : 0,
-        isLive: isLiveRaw === true || String(isLiveRaw).toLowerCase() === 'true',
+        isLive,
         headers,
         direct: false,
     };
+
+    if (!isLive) {
+        setCachedStreamInfo(validation.url, resolved);
+    }
+
+    return { ...resolved, cached: false };
 }
 
 function parseTimestampToSeconds(raw) {
@@ -1363,6 +1420,8 @@ module.exports = {
     downloadAudioForPlayback,
     sanitizeHttpHeaders,
     resolveStreamForPlayback,
+    evictCachedStreamInfo,
+    clearStreamResolveCache,
     sanitizeFilename,
     parseTimestampToSeconds,
     formatSecondsToTimestamp,

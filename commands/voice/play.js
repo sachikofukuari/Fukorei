@@ -6,7 +6,7 @@ const {
     extractPlayableAttachment,
     resolveStreamForPlayback,
 } = require('../../utils/ytdlpHelper');
-const { enqueueItem } = require('../../utils/voiceManager');
+const { enqueueItem, preJoinVoiceChannel } = require('../../utils/voiceManager');
 const { isEphemeral } = require('../../utils/settingsManager');
 
 const PLAYABLE_EXTS = new Set([
@@ -136,18 +136,19 @@ module.exports = {
         }
 
         // Case B: URL playback via direct streaming (zero disk download)
-        let statusMsg = null;
-        if (isInteraction) {
-            await messageOrInteraction.deferReply({ ephemeral }).catch(() => {});
-        } else {
-            await messageOrInteraction.channel?.sendTyping?.().catch(() => {});
-            statusMsg = await messageOrInteraction.reply('resolving audio stream...').catch(() => null);
-        }
+        const preJoinPromise = preJoinVoiceChannel(guild, vc);
+        const statusPromise = isInteraction
+            ? messageOrInteraction.deferReply({ ephemeral }).catch(() => {})
+            : (messageOrInteraction.channel?.sendTyping?.().catch(() => {}),
+                messageOrInteraction.reply('resolving audio stream...').catch(() => null));
+        const infoPromise = resolveStreamForPlayback(chosenUrl);
 
         const sendFinal = async (text) => {
             if (isInteraction) {
+                await statusPromise;
                 return messageOrInteraction.editReply({ content: text }).catch(() => {});
             }
+            const statusMsg = await statusPromise;
             if (statusMsg) {
                 return statusMsg.edit({ content: text }).catch(() => {});
             }
@@ -155,7 +156,12 @@ module.exports = {
         };
 
         try {
-            const info = await resolveStreamForPlayback(chosenUrl);
+            const info = await infoPromise;
+            const preJoin = await preJoinPromise;
+            if (!preJoin.ok) {
+                return sendFinal(preJoin.error || 'failed to join voice channel.');
+            }
+
             const displayTitle = info.isLive ? `[LIVE] ${info.title}` : info.title;
             const res = await enqueueItem(guild, vc, {
                 type: 'stream',
@@ -164,6 +170,7 @@ module.exports = {
                 originalUrl: info.originalUrl,
                 isLive: info.isLive,
                 headers: info.headers,
+                cached: Boolean(info.cached),
                 requestedBy: user.tag || user.username,
             });
 

@@ -696,7 +696,7 @@ async function processQueue(guildId) {
                 }
             } else if (item.type === 'stream') {
                 try {
-                    const { validateMediaUrl, sanitizeHttpHeaders } = require('./ytdlpHelper');
+                    const { validateMediaUrl, sanitizeHttpHeaders, evictCachedStreamInfo } = require('./ytdlpHelper');
                     const validation = await validateMediaUrl(item.streamUrl);
                     if (!validation.ok) {
                         throw new Error(validation.error || 'Invalid stream URL');
@@ -706,6 +706,10 @@ async function processQueue(guildId) {
                         '-hide_banner',
                         '-loglevel',
                         'error',
+                        '-fflags',
+                        'nobuffer',
+                        '-flags',
+                        'low_delay',
                         '-reconnect',
                         '1',
                         '-reconnect_streamed',
@@ -719,7 +723,7 @@ async function processQueue(guildId) {
                         '-analyzeduration',
                         '0',
                         '-probesize',
-                        '32768',
+                        '16384',
                         '-f',
                         's16le',
                         '-ar',
@@ -733,6 +737,7 @@ async function processQueue(guildId) {
                         console.warn(
                             `Direct stream failed in guild ${guildId} (${outcome.error?.message || 'unknown error'}); falling back to yt-dlp pipe.`
                         );
+                        evictCachedStreamInfo(item.originalUrl);
                         await playYtdlpPipe(state, item.originalUrl);
                     }
                 } catch (err) {
@@ -756,6 +761,100 @@ async function processQueue(guildId) {
                 scheduleIdleLeave(guildId, state);
             }
         }
+    }
+}
+
+/**
+ * Pre-join a voice channel in parallel with URL resolution (never throws).
+ */
+async function preJoinVoiceChannel(guild, voiceChannel) {
+    try {
+        if (!guild || !voiceChannel) {
+            return { ok: false, error: 'you need to join a voice channel first.' };
+        }
+
+        const me = guild.members?.me;
+        const perms = me && typeof voiceChannel.permissionsFor === 'function'
+            ? voiceChannel.permissionsFor(me)
+            : null;
+        if (
+            !perms ||
+            !perms.has(PermissionsBitField.Flags.Connect) ||
+            !perms.has(PermissionsBitField.Flags.Speak)
+        ) {
+            return {
+                ok: false,
+                error: 'i do not have permission to connect and speak in that voice channel.',
+            };
+        }
+
+        let state = guildStates.get(guild.id);
+        if (!state) {
+            state = createGuildState(guild.id);
+        }
+
+        if (state.connectingPromise) {
+            if (state.connectingChannelId === voiceChannel.id) {
+                try {
+                    await state.connectingPromise;
+                } catch (err) {
+                    return { ok: false, error: err?.message || 'failed to join voice channel.' };
+                }
+                state = guildStates.get(guild.id);
+                if (!state) {
+                    state = createGuildState(guild.id);
+                }
+            } else {
+                return { ok: false, error: 'bot is currently connecting to another voice channel.' };
+            }
+        }
+
+        if (
+            state.connection &&
+            state.connection.state.status !== VoiceConnectionStatus.Destroyed &&
+            state.channelId &&
+            state.channelId !== voiceChannel.id
+        ) {
+            const oldChannel = guild.channels.cache.get(state.channelId);
+            const humanCount = oldChannel?.members
+                ? oldChannel.members.filter(m => !m.user.bot).size
+                : 0;
+            const canMove = !state.processing && !state.current && state.queue.length === 0 && humanCount === 0;
+            if (!canMove) {
+                return { ok: false, error: 'bot is currently busy in another voice channel.' };
+            }
+        }
+
+        clearTimers(state);
+
+        const needsJoin =
+            !state.connection ||
+            state.connection.state.status === VoiceConnectionStatus.Destroyed ||
+            state.channelId !== voiceChannel.id;
+
+        if (needsJoin) {
+            try {
+                state.connectingChannelId = voiceChannel.id;
+                state.connectingPromise = connectToChannel(guild, voiceChannel, state).finally(() => {
+                    state.connectingPromise = null;
+                    state.connectingChannelId = null;
+                });
+                await state.connectingPromise;
+            } catch (err) {
+                if (!state.processing && state.queue.length === 0) {
+                    cleanupState(guild.id);
+                }
+                return { ok: false, error: err?.message || 'failed to join voice channel.' };
+            }
+        }
+
+        if (!state.processing && !state.current && state.queue.length === 0) {
+            scheduleIdleLeave(guild.id, state);
+        }
+
+        return { ok: true };
+    } catch (err) {
+        return { ok: false, error: err?.message || 'failed to join voice channel.' };
     }
 }
 
@@ -965,6 +1064,7 @@ function canControlVoice(guild, member, userId) {
 
 module.exports = {
     initVoiceEvents,
+    preJoinVoiceChannel,
     enqueueItem,
     skip,
     stop,
