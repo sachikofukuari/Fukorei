@@ -30,30 +30,42 @@ const VI_UNACCENTED_WORDS = new Set([
 VI_UNACCENTED_WORDS.delete('the');
 // 'hay' is also common in VI ('hay quá' / 'hoặc'), keep in VI. 'con' is common in VI.
 
+const NEUTRAL_LOANWORDS = new Set([
+    'ok', 'okay', 'lol', 'lmao', 'wtf', 'bruh', 'bro', 'dude', 'man', 'guys',
+    'gg', 'nice', 'cool', 'wait', 'check', 'test', 'fix', 'bug', 'lag', 'ping',
+    'bot', 'vc', 'voice', 'audio', 'video', 'music', 'game', 'play', 'skip', 'stop',
+    'server', 'discord', 'hi', 'hey', 'hello', 'bye', 'sorry', 'thanks', 'thank',
+    'yes', 'yeah', 'yep', 'nope', 'no', 'good', 'great', 'real', 'chill', 'ready',
+    'done', 'help', 'start', 'join', 'leave', 'code', 'rank', 'carry', 'feed', 'mid',
+    'top', 'sp', 'ad', 'jg', 'mute', 'ban', 'kick', 'spam', 'clip', 'download',
+    'link', 'file',
+]);
+
 const EN_WORDS = new Set([
     'the', 'be', 'to', 'of', 'and', 'a', 'in', 'that', 'have', 'it',
     'for', 'not', 'on', 'with', 'he', 'as', 'you', 'do', 'at', 'this',
     'but', 'his', 'by', 'from', 'they', 'we', 'say', 'her', 'she', 'or',
     'an', 'will', 'my', 'one', 'all', 'would', 'there', 'their', 'what', 'so',
     'up', 'out', 'if', 'about', 'who', 'get', 'which', 'go', 'me', 'when',
-    'make', 'can', 'like', 'time', 'no', 'just', 'him', 'know', 'take', 'into',
-    'year', 'your', 'good', 'some', 'could', 'them', 'see', 'other', 'than', 'then',
+    'make', 'can', 'like', 'time', 'just', 'him', 'know', 'take', 'into',
+    'year', 'your', 'some', 'could', 'them', 'see', 'other', 'than', 'then',
     'now', 'look', 'only', 'come', 'its', 'over', 'think', 'also', 'back', 'after',
     'use', 'two', 'how', 'our', 'work', 'first', 'well', 'way', 'even', 'new',
-    'want', 'because', 'any', 'these', 'give', 'day', 'most', 'us', 'hello', 'hey',
-    'hi', 'bro', 'dude', 'man', 'guys', 'please', 'thanks', 'thank', 'sorry', 'check',
-    'play', 'stop', 'skip', 'start', 'join', 'leave', 'help', 'voice', 'audio', 'video',
-    'music', 'game', 'server', 'discord', 'bot', 'fix', 'bug', 'code', 'test', 'nice',
-    'cool', 'awesome', 'great', 'really', 'very', 'much', 'more', 'less', 'here', 'where',
-    'why', 'today', 'tomorrow', 'yesterday', 'morning', 'night', 'wait', 'ready', 'done', 'right',
-    'left', 'yes', 'yeah', 'yep', 'nope', 'maybe', 'sure', 'actually', 'literally', 'basically',
+    'want', 'because', 'any', 'these', 'give', 'day', 'most', 'us', 'please',
+    'awesome', 'really', 'very', 'much', 'more', 'less', 'here', 'where',
+    'why', 'today', 'tomorrow', 'yesterday', 'morning', 'night', 'right',
+    'left', 'maybe', 'sure', 'actually', 'literally', 'basically',
     'honestly', 'though', 'still', 'already', 'never', 'always', 'again', 'something', 'nothing', 'everything',
     'everyone', 'someone', 'anyone', 'people', 'friend', 'friends', 'need', 'should', 'must', 'might',
     'dont', 'cant', 'wont', 'im', 'youre', 'hes', 'shes', 'theyre', 'ive', 'weve',
     'thats', 'whats', 'lets', 'is', 'are', 'was', 'were', 'been', 'being', 'has',
-    'had', 'did', 'does', 'am', 'wtf', 'lmao', 'lol', 'bruh', 'ok', 'okay',
+    'had', 'did', 'does', 'am',
     'may', 'too', 'got', 'going', 'doing', 'trying', 'working', 'playing', 'watching', 'listening',
 ]);
+
+for (const word of NEUTRAL_LOANWORDS) {
+    EN_WORDS.delete(word);
+}
 
 /**
  * Sanitize Discord message text for TTS playback.
@@ -133,52 +145,96 @@ function sanitizeTtsText(rawText, message = null) {
 }
 
 /**
+ * Detect whether a text string is Vietnamese ('vi') or English ('en') with confidence scoring.
+ * @param {string} text
+ * @returns {{ lang: 'vi' | 'en', confidence: 'high' | 'low', viScore: number, enScore: number }}
+ */
+function detectLanguageDetailed(text) {
+    if (!text || typeof text !== 'string') {
+        return { lang: 'vi', confidence: 'low', viScore: 0, enScore: 0 };
+    }
+
+    const words = text.match(/\p{L}+/gu);
+    if (!words || words.length === 0) {
+        return { lang: 'vi', confidence: 'low', viScore: 0, enScore: 0 };
+    }
+
+    let viScore = 0;
+    let enScore = 0;
+    let viDiacriticCount = 0;
+    let viWordCount = 0;
+    let enStrongCount = 0;
+
+    for (const rawWord of words) {
+        if (VI_DIACRITIC_REGEX.test(rawWord)) {
+            viScore += 3.0;
+            viDiacriticCount += 1;
+            continue;
+        }
+
+        const lower = rawWord.toLowerCase();
+        const isVi = VI_UNACCENTED_WORDS.has(lower);
+        const isNeutral = NEUTRAL_LOANWORDS.has(lower);
+        const isEn = !isNeutral && EN_WORDS.has(lower);
+
+        if (isVi) {
+            viScore += 1.5;
+            viWordCount += 1;
+        }
+        if (isEn) {
+            enScore += 1.3;
+            enStrongCount += 1;
+        } else if (isNeutral) {
+            enScore += 0.35;
+        }
+
+        if (!isVi && !isNeutral) {
+            if (EN_CHAR_REGEX.test(lower)) {
+                enScore += 0.8;
+            }
+            if (lower.length >= 4 && EN_SUFFIX_REGEX.test(lower)) {
+                enScore += 0.8;
+                if (lower.length >= 5) {
+                    enStrongCount += 1;
+                }
+            }
+        }
+    }
+
+    if (viDiacriticCount > 0) {
+        if (enStrongCount >= 4 && enScore >= viScore * 2.5) {
+            return { lang: 'en', confidence: 'high', viScore, enScore };
+        }
+        return { lang: 'vi', confidence: 'high', viScore, enScore };
+    }
+
+    if (viScore >= 1.5 && viScore >= enScore) {
+        return { lang: 'vi', confidence: 'high', viScore, enScore };
+    }
+
+    if (
+        enScore > viScore &&
+        (enStrongCount >= 2 || (enStrongCount >= 1 && words.length >= 3 && viScore === 0))
+    ) {
+        return { lang: 'en', confidence: 'high', viScore, enScore };
+    }
+
+    return { lang: 'vi', confidence: 'low', viScore, enScore };
+}
+
+/**
  * Detect whether a text string is Vietnamese ('vi') or English ('en').
  * Ties default to 'vi'.
  * @param {string} text
  * @returns {'vi' | 'en'}
  */
 function detectLanguage(text) {
-    if (!text || typeof text !== 'string') return 'vi';
-
-    const words = text.match(/\p{L}+/gu);
-    if (!words || words.length === 0) return 'vi';
-
-    let viScore = 0;
-    let enScore = 0;
-
-    for (const rawWord of words) {
-        if (VI_DIACRITIC_REGEX.test(rawWord)) {
-            viScore += 2.5;
-            continue;
-        }
-
-        const lower = rawWord.toLowerCase();
-        const isVi = VI_UNACCENTED_WORDS.has(lower);
-        const isEn = EN_WORDS.has(lower);
-
-        if (isVi) {
-            viScore += 1.5;
-        }
-        if (isEn) {
-            enScore += 1.2;
-        }
-
-        if (!isVi) {
-            if (EN_CHAR_REGEX.test(lower)) {
-                enScore += 0.8;
-            }
-            if (lower.length >= 4 && EN_SUFFIX_REGEX.test(lower)) {
-                enScore += 0.8;
-            }
-        }
-    }
-
-    return enScore > viScore ? 'en' : 'vi';
+    return detectLanguageDetailed(text).lang;
 }
 
 module.exports = {
     sanitizeTtsText,
     detectLanguage,
+    detectLanguageDetailed,
     MAX_TTS_CHARS,
 };

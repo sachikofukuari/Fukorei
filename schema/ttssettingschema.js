@@ -26,6 +26,11 @@ const ttsSettingSchema = new mongoose.Schema({
         enum: ['auto', 'vi', 'en'],
         default: 'auto',
     },
+    engine: {
+        type: String,
+        enum: ['fast', 'edge'],
+        default: 'fast',
+    },
 }, { timestamps: true });
 
 module.exports = mongoose.models.ttssetting || mongoose.model('ttssetting', ttsSettingSchema);

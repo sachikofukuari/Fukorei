@@ -11,8 +11,8 @@ const {
     entersState,
 } = require('@discordjs/voice');
 
-const { synthesizeTtsToFile } = require('./ttsManager');
-const { getFfmpegPath } = require('./binaryResolver');
+const { synthesizeTtsBuffer } = require('./ttsManager');
+const { getFfmpegPath, getChildProcessEnv } = require('./binaryResolver');
 const { isOwner } = require('./adminManager');
 
 const IDLE_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
@@ -229,13 +229,8 @@ async function connectToChannel(guild, voiceChannel, state) {
     state.channelId = voiceChannel.id;
 }
 
-function playFfmpegStream(state, ffmpegArgs) {
+function runFfmpegPlayback(state, ffmpeg) {
     return new Promise((resolve) => {
-        const ffmpeg = spawn(resolveFfmpegPath(), ffmpegArgs, {
-            stdio: ['ignore', 'pipe', 'pipe'],
-            windowsHide: true,
-        });
-
         state.currentFfmpeg = ffmpeg;
         let stderrBuf = '';
         let settled = false;
@@ -387,6 +382,57 @@ function playFfmpegStream(state, ffmpegArgs) {
     });
 }
 
+function playFfmpegStream(state, ffmpegArgs) {
+    const ffmpeg = spawn(resolveFfmpegPath(), ffmpegArgs, {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+        env: getChildProcessEnv(),
+    });
+    return runFfmpegPlayback(state, ffmpeg);
+}
+
+function playFfmpegBuffer(state, inputBuffer, { speed = 1.0, needsAtempo = false } = {}) {
+    const ffmpegArgs = [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-i',
+        'pipe:0',
+        '-vn',
+        ...(needsAtempo ? ['-filter:a', `atempo=${speed}`] : []),
+        '-f',
+        's16le',
+        '-ar',
+        '48000',
+        '-ac',
+        '2',
+        'pipe:1',
+    ];
+
+    const ffmpeg = spawn(resolveFfmpegPath(), ffmpegArgs, {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+        env: getChildProcessEnv(),
+    });
+
+    ffmpeg.stdin.on('error', () => {});
+    ffmpeg.stdin.end(inputBuffer);
+
+    return runFfmpegPlayback(state, ffmpeg);
+}
+
+function prefetchTtsItem(item) {
+    if (item?.type === 'tts' && !item.audioPromise) {
+        item.audioPromise = synthesizeTtsBuffer({
+            text: item.text,
+            voice: item.voice,
+            lang: item.lang,
+            speed: item.speed,
+            engine: item.engine,
+        }).catch(err => ({ error: err }));
+    }
+}
+
 async function processQueue(guildId) {
     const state = guildStates.get(guildId);
     if (!state || state.processing || state.destroyed) return;
@@ -404,45 +450,38 @@ async function processQueue(guildId) {
             state.current = item;
             state.currentSkipped = false;
 
+            if (state.queue[0]?.type === 'tts') {
+                prefetchTtsItem(state.queue[0]);
+            }
+
             if (item.type === 'tts') {
-                let ttsResult = null;
-                let reactedSpeaking = false;
+                let reactPromise = null;
                 try {
-                    ttsResult = await synthesizeTtsToFile({
+                    const synth = await (item.audioPromise || synthesizeTtsBuffer({
                         text: item.text,
                         voice: item.voice,
                         lang: item.lang,
                         speed: item.speed,
-                    });
+                        engine: item.engine,
+                    }));
+                    if (synth?.error) {
+                        throw synth.error;
+                    }
 
                     if (state.destroyed || state.currentSkipped) {
                         continue;
                     }
 
-                    if (item.message?.react) {
-                        await item.message.react('🗣️').then(() => {
-                            reactedSpeaking = true;
-                        }).catch(() => {});
-                    }
+                    reactPromise = item.message?.react
+                        ? item.message.react('🗣️').then(() => true).catch(() => false)
+                        : Promise.resolve(false);
 
-                    const ffmpegArgs = [
-                        '-i',
-                        ttsResult.filePath,
-                        '-analyzeduration',
-                        '0',
-                        '-loglevel',
-                        'error',
-                        '-f',
-                        's16le',
-                        '-ar',
-                        '48000',
-                        '-ac',
-                        '2',
-                        'pipe:1',
-                    ];
+                    const outcome = await playFfmpegBuffer(state, synth.buffer, {
+                        speed: synth.speed,
+                        needsAtempo: synth.needsAtempo,
+                    });
 
-                    const outcome = await playFfmpegStream(state, ffmpegArgs);
-
+                    const reactedSpeaking = await reactPromise;
                     if (reactedSpeaking && item.message?.reactions) {
                         const botId = item.message.client?.user?.id;
                         if (botId) {
@@ -457,6 +496,7 @@ async function processQueue(guildId) {
                     }
                 } catch (err) {
                     console.error(`TTS playback error in guild ${guildId}:`, err?.message || err);
+                    const reactedSpeaking = reactPromise ? await reactPromise.catch(() => false) : false;
                     if (reactedSpeaking && item.message?.reactions) {
                         const botId = item.message.client?.user?.id;
                         if (botId) {
@@ -467,7 +507,6 @@ async function processQueue(guildId) {
                         await item.message.react('❌').catch(() => {});
                     }
                 } finally {
-                    await safeCleanup(ttsResult?.cleanup);
                     await safeCleanup(item.cleanup);
                     state.current = null;
                 }
@@ -586,6 +625,9 @@ async function enqueueItem(guild, voiceChannel, item) {
     // Single-flight VC join lock
     if (state.connectingPromise) {
         if (state.connectingChannelId === voiceChannel.id) {
+            if (item.type === 'tts' && state.queue.length < 2) {
+                prefetchTtsItem(item);
+            }
             try {
                 await state.connectingPromise;
             } catch (err) {
@@ -618,6 +660,11 @@ async function enqueueItem(guild, voiceChannel, item) {
     }
 
     clearTimers(state);
+
+    // Prefetch TTS audio in parallel with VC join or short queue
+    if (item.type === 'tts' && state.queue.length < 2) {
+        prefetchTtsItem(item);
+    }
 
     // Join or move to the requested voice channel if needed
     const needsJoin =
@@ -758,4 +805,5 @@ module.exports = {
     resolveFfmpegPath,
     canControlVoice,
     playFfmpegStream,
+    playFfmpegBuffer,
 };

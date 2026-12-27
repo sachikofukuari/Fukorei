@@ -1,5 +1,6 @@
 const fs = require('fs');
 const path = require('path');
+const https = require('https');
 const { execFile } = require('child_process');
 const axios = require('axios');
 const mongoose = require('mongoose');
@@ -7,9 +8,20 @@ const { MsEdgeTTS, OUTPUT_FORMAT } = require('msedge-tts');
 
 const TtsSetting = require('../schema/ttssettingschema');
 const GuildTtsConfig = require('../schema/guildttsschema');
-const { sanitizeTtsText, detectLanguage } = require('./ttsLangDetect');
+const { sanitizeTtsText, detectLanguageDetailed } = require('./ttsLangDetect');
 const { isCommandDisabled } = require('./adminManager');
 const { getFfmpegPath, getAppTempRoot, getChildProcessEnv } = require('./binaryResolver');
+
+const googleTtsHttp = axios.create({
+    httpsAgent: new https.Agent({ keepAlive: true, maxSockets: 8 }),
+    timeout: 5000,
+    headers: { 'User-Agent': 'Mozilla/5.0' },
+});
+
+const STICKY_LANG_TTL_MS = 5 * 60 * 1000;
+const EDGE_IDLE_TTL_MS = 45_000;
+const EDGE_CIRCUIT_TTL_MS = 120_000;
+const EDGE_SYNTH_TIMEOUT_MS = 3500;
 
 async function createTtsTempDir() {
     const root = getAppTempRoot();
@@ -18,12 +30,21 @@ async function createTtsTempDir() {
 }
 
 const VI_VOICES = {
+    google: {
+        alias: 'google',
+        name: 'google-vi',
+        label: 'Google VI (Instant ~0.2s)',
+        gender: 'Female',
+        locale: 'vi',
+        engine: 'fast',
+    },
     hoaimy: {
         alias: 'hoaimy',
         name: 'vi-VN-HoaiMyNeural',
         label: 'Hoài My (Female, VI)',
         gender: 'Female',
         locale: 'vi-VN',
+        engine: 'edge',
     },
     namminh: {
         alias: 'namminh',
@@ -31,16 +52,42 @@ const VI_VOICES = {
         label: 'Nam Minh (Male, VI)',
         gender: 'Male',
         locale: 'vi-VN',
+        engine: 'edge',
     },
 };
 
 const EN_VOICES = {
+    'google-us': {
+        alias: 'google-us',
+        name: 'google-en-US',
+        label: 'Google US (Instant ~0.2s)',
+        gender: 'Female',
+        locale: 'en-US',
+        engine: 'fast',
+    },
+    'google-uk': {
+        alias: 'google-uk',
+        name: 'google-en-GB',
+        label: 'Google UK (Instant ~0.2s)',
+        gender: 'Female',
+        locale: 'en-GB',
+        engine: 'fast',
+    },
+    'google-au': {
+        alias: 'google-au',
+        name: 'google-en-AU',
+        label: 'Google AU (Instant ~0.2s)',
+        gender: 'Female',
+        locale: 'en-AU',
+        engine: 'fast',
+    },
     aria: {
         alias: 'aria',
         name: 'en-US-AriaNeural',
         label: 'Aria (Female, US)',
         gender: 'Female',
         locale: 'en-US',
+        engine: 'edge',
     },
     guy: {
         alias: 'guy',
@@ -48,6 +95,7 @@ const EN_VOICES = {
         label: 'Guy (Male, US)',
         gender: 'Male',
         locale: 'en-US',
+        engine: 'edge',
     },
     jenny: {
         alias: 'jenny',
@@ -55,6 +103,7 @@ const EN_VOICES = {
         label: 'Jenny (Female, US)',
         gender: 'Female',
         locale: 'en-US',
+        engine: 'edge',
     },
     andrew: {
         alias: 'andrew',
@@ -62,6 +111,7 @@ const EN_VOICES = {
         label: 'Andrew (Male, US)',
         gender: 'Male',
         locale: 'en-US',
+        engine: 'edge',
     },
     emma: {
         alias: 'emma',
@@ -69,6 +119,7 @@ const EN_VOICES = {
         label: 'Emma (Female, US)',
         gender: 'Female',
         locale: 'en-US',
+        engine: 'edge',
     },
     sonia: {
         alias: 'sonia',
@@ -76,6 +127,7 @@ const EN_VOICES = {
         label: 'Sonia (Female, UK)',
         gender: 'Female',
         locale: 'en-GB',
+        engine: 'edge',
     },
     ryan: {
         alias: 'ryan',
@@ -83,6 +135,7 @@ const EN_VOICES = {
         label: 'Ryan (Male, UK)',
         gender: 'Male',
         locale: 'en-GB',
+        engine: 'edge',
     },
     natasha: {
         alias: 'natasha',
@@ -90,6 +143,7 @@ const EN_VOICES = {
         label: 'Natasha (Female, AU)',
         gender: 'Female',
         locale: 'en-AU',
+        engine: 'edge',
     },
     william: {
         alias: 'william',
@@ -97,21 +151,30 @@ const EN_VOICES = {
         label: 'William (Male, AU)',
         gender: 'Male',
         locale: 'en-AU',
+        engine: 'edge',
     },
 };
 
 const DEFAULT_USER_TTS = {
-    viVoice: VI_VOICES.hoaimy.name,
-    enVoice: EN_VOICES.aria.name,
+    engine: 'fast',
+    viVoice: 'google-vi',
+    enVoice: 'google-en-US',
     speed: 1.0,
     langMode: 'auto',
 };
 
 // In-memory caches synced with MongoDB
-// Map<userId, { userId, viVoice, enVoice, speed, langMode }>
+// Map<userId, { userId, engine, viVoice, enVoice, speed, langMode }>
 const userTtsCache = new Map();
 // Map<guildId, Set<channelId>>
 const guildAutoTtsCache = new Map();
+// Map<`${guildId}:${userId}`, { lang: 'vi' | 'en', updatedAt: number }>
+const userStickyLang = new Map();
+// Edge TTS per-locale circuit breaker & reusable client pool
+// Map<'vi' | 'en', number>
+const edgeCircuitUntil = new Map();
+// Map<voiceName, { tts: MsEdgeTTS, idleTimer: NodeJS.Timeout | null }>
+const edgeClientPool = new Map();
 
 function clampSpeed(speed) {
     const num = Number(speed);
@@ -135,11 +198,52 @@ function speedToEdgeRate(speed) {
     return `${clampedPct >= 0 ? '+' : ''}${clampedPct}%`;
 }
 
+function getGoogleAccentForVoice(voice, lang) {
+    if (lang === 'vi') return 'vi';
+    if (typeof voice === 'string' && voice.startsWith('google-en-')) {
+        return voice.slice('google-'.length);
+    }
+    if (typeof voice === 'string' && voice.includes('-GB-')) {
+        return 'en-GB';
+    }
+    if (typeof voice === 'string' && voice.includes('-AU-')) {
+        return 'en-AU';
+    }
+    return 'en-US';
+}
+
+function resolveAutoLanguage(guildId, userId, text) {
+    const key = `${guildId || 'dm'}:${userId || 'unknown'}`;
+    const detected = detectLanguageDetailed(text);
+    const now = Date.now();
+
+    if (detected.confidence === 'high') {
+        userStickyLang.set(key, { lang: detected.lang, updatedAt: now });
+        return detected.lang;
+    }
+
+    const entry = userStickyLang.get(key);
+    if (entry && now - entry.updatedAt < STICKY_LANG_TTL_MS) {
+        entry.updatedAt = now;
+        return entry.lang;
+    }
+
+    return 'vi';
+}
+
+function clearStickyLang(guildId, userId) {
+    if (!guildId && !userId) {
+        userStickyLang.clear();
+        return;
+    }
+    userStickyLang.delete(`${guildId || 'dm'}:${userId || 'unknown'}`);
+}
+
 /**
- * Resolve a voice alias, label substring, or exact Edge Neural shortName.
+ * Resolve a voice alias, label substring, or exact voice name (Google Instant or Edge Neural).
  * @param {string} input
  * @param {'vi' | 'en'} [expectedLang]
- * @returns {{ lang: 'vi' | 'en', voice: { alias: string, name: string, label: string, gender: string, locale: string } } | null}
+ * @returns {{ lang: 'vi' | 'en', voice: { alias: string, name: string, label: string, gender: string, locale: string, engine: 'fast' | 'edge' } } | null}
  */
 function resolveVoiceInput(input, expectedLang) {
     if (!input || typeof input !== 'string') return null;
@@ -155,7 +259,7 @@ function resolveVoiceInput(input, expectedLang) {
         pools.push({ lang: 'en', map: EN_VOICES });
     }
 
-    // 1. Exact alias or exact Edge shortName
+    // 1. Exact alias or exact voice name (including google-vi, google-en-US/GB/AU, and Edge shortNames)
     for (const { lang, map } of pools) {
         for (const voice of Object.values(map)) {
             if (voice.alias.toLowerCase() === lower || voice.name.toLowerCase() === lower) {
@@ -173,7 +277,17 @@ function resolveVoiceInput(input, expectedLang) {
         }
     }
 
-    // 3. Direct valid Edge shortName (e.g., vi-VN-... or en-US-...)
+    // 3. Direct Google Instant voice names
+    if ((!expectedLang || expectedLang === 'vi') && /^google-vi$/i.test(raw)) {
+        return { lang: 'vi', voice: VI_VOICES.google };
+    }
+    if ((!expectedLang || expectedLang === 'en') && /^google-en-(US|GB|AU)$/i.test(raw)) {
+        const region = raw.slice('google-en-'.length).toUpperCase();
+        const key = region === 'GB' ? 'google-uk' : region === 'AU' ? 'google-au' : 'google-us';
+        return { lang: 'en', voice: EN_VOICES[key] };
+    }
+
+    // 4. Direct valid Edge shortName (e.g., vi-VN-... or en-US-...)
     if ((!expectedLang || expectedLang === 'vi') && /^vi-VN-[A-Za-z0-9-]+$/i.test(raw)) {
         return {
             lang: 'vi',
@@ -183,6 +297,7 @@ function resolveVoiceInput(input, expectedLang) {
                 label: raw,
                 gender: 'Unknown',
                 locale: 'vi-VN',
+                engine: 'edge',
             },
         };
     }
@@ -196,6 +311,7 @@ function resolveVoiceInput(input, expectedLang) {
                 label: raw,
                 gender: 'Unknown',
                 locale,
+                engine: 'edge',
             },
         };
     }
@@ -219,6 +335,7 @@ async function initTtsSettings() {
         for (const doc of userDocs) {
             userTtsCache.set(doc.userId, {
                 userId: doc.userId,
+                engine: ['fast', 'edge'].includes(doc.engine) ? doc.engine : 'fast',
                 viVoice: doc.viVoice || DEFAULT_USER_TTS.viVoice,
                 enVoice: doc.enVoice || DEFAULT_USER_TTS.enVoice,
                 speed: clampSpeed(doc.speed ?? DEFAULT_USER_TTS.speed),
@@ -247,7 +364,11 @@ async function initTtsSettings() {
  */
 function getUserTtsSettings(userId) {
     if (userId && userTtsCache.has(userId)) {
-        return { ...userTtsCache.get(userId) };
+        const cached = userTtsCache.get(userId);
+        return {
+            ...cached,
+            engine: ['fast', 'edge'].includes(cached.engine) ? cached.engine : 'fast',
+        };
     }
     return {
         userId: userId || 'unknown',
@@ -262,6 +383,9 @@ async function updateUserTtsSettings(userId, patch = {}) {
     const current = getUserTtsSettings(userId);
     const updated = {
         userId,
+        engine: ['fast', 'edge'].includes(patch.engine)
+            ? patch.engine
+            : (['fast', 'edge'].includes(current.engine) ? current.engine : 'fast'),
         viVoice: typeof patch.viVoice === 'string' && patch.viVoice.trim() ? patch.viVoice.trim() : current.viVoice,
         enVoice: typeof patch.enVoice === 'string' && patch.enVoice.trim() ? patch.enVoice.trim() : current.enVoice,
         speed: patch.speed !== undefined ? clampSpeed(patch.speed) : current.speed,
@@ -275,6 +399,7 @@ async function updateUserTtsSettings(userId, patch = {}) {
             { userId },
             {
                 userId,
+                engine: updated.engine,
                 viVoice: updated.viVoice,
                 enVoice: updated.enVoice,
                 speed: updated.speed,
@@ -404,27 +529,64 @@ function runFfmpegAtempo(rawPath, outPath, speed) {
     });
 }
 
-/**
- * Fallback TTS using Google Translate TTS endpoint.
- */
-async function synthesizeGoogleTtsToFile({ text, lang = 'vi', speed = 1.0, tempDir = null }) {
-    const clampedSpeed = clampSpeed(speed);
-    const ownTempDir = !tempDir;
-    const workDir = tempDir || (await createTtsTempDir());
-    const cleanup = async () => {
-        await fs.promises.rm(workDir, { recursive: true, force: true }).catch(() => {});
-    };
-
+function evictEdgeClient(voiceName) {
+    const entry = edgeClientPool.get(voiceName);
+    if (!entry) return;
+    if (entry.idleTimer) {
+        clearTimeout(entry.idleTimer);
+        entry.idleTimer = null;
+    }
+    edgeClientPool.delete(voiceName);
     try {
-        const chunks = splitTextIntoChunks(text, 180);
-        if (chunks.length === 0) {
-            throw new Error('Empty TTS text');
-        }
+        entry.tts.close();
+    } catch {}
+}
 
-        const buffers = [];
-        const tl = lang === 'en' ? 'en' : 'vi';
-        for (const chunk of chunks) {
-            const res = await axios.get('https://translate.google.com/translate_tts', {
+function touchEdgeClient(voiceName) {
+    const entry = edgeClientPool.get(voiceName);
+    if (!entry) return;
+    if (entry.idleTimer) {
+        clearTimeout(entry.idleTimer);
+    }
+    entry.idleTimer = setTimeout(() => {
+        evictEdgeClient(voiceName);
+    }, EDGE_IDLE_TTL_MS);
+    entry.idleTimer.unref?.();
+}
+
+async function getOrCreateEdgeClient(voiceName) {
+    const existing = edgeClientPool.get(voiceName);
+    if (existing) {
+        if (existing.idleTimer) {
+            clearTimeout(existing.idleTimer);
+            existing.idleTimer = null;
+        }
+        return existing.tts;
+    }
+
+    const tts = new MsEdgeTTS({
+        connectionTimeoutMs: EDGE_SYNTH_TIMEOUT_MS,
+        synthesisTimeoutMs: EDGE_SYNTH_TIMEOUT_MS,
+    });
+    await tts.setMetadata(voiceName, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
+    edgeClientPool.set(voiceName, { tts, idleTimer: null });
+    return tts;
+}
+
+/**
+ * Zero-disk in-memory TTS synthesis via keep-alive Google Translate TTS.
+ */
+async function synthesizeGoogleTtsBuffer({ text, lang = 'vi', voice = null, speed = 1.0 }) {
+    const clampedSpeed = clampSpeed(speed);
+    const chunks = splitTextIntoChunks(text, 180);
+    if (chunks.length === 0) {
+        throw new Error('Empty TTS text');
+    }
+
+    const tl = getGoogleAccentForVoice(voice, lang);
+    const buffers = await Promise.all(
+        chunks.map(async (chunk) => {
+            const res = await googleTtsHttp.get('https://translate.google.com/translate_tts', {
                 params: {
                     ie: 'UTF-8',
                     q: chunk,
@@ -432,10 +594,6 @@ async function synthesizeGoogleTtsToFile({ text, lang = 'vi', speed = 1.0, tempD
                     client: 'tw-ob',
                 },
                 responseType: 'arraybuffer',
-                timeout: 10000,
-                headers: {
-                    'User-Agent': 'Mozilla/5.0',
-                },
             });
             const contentType = String(res.headers?.['content-type'] || '').toLowerCase();
             const buf = Buffer.from(res.data);
@@ -443,31 +601,172 @@ async function synthesizeGoogleTtsToFile({ text, lang = 'vi', speed = 1.0, tempD
             if (contentType.includes('text/html') || headText.startsWith('<')) {
                 throw new Error('Google TTS returned HTML instead of audio (possible rate limit)');
             }
-            if (buf.length > 0) {
-                buffers.push(buf);
-            }
-        }
+            return buf;
+        })
+    );
 
-        if (buffers.length === 0) {
-            throw new Error('Google TTS returned empty audio');
-        }
+    const nonEmpty = buffers.filter(b => b && b.length > 0);
+    if (nonEmpty.length === 0) {
+        throw new Error('Google TTS returned empty audio');
+    }
 
-        const rawPath = path.join(workDir, 'google-raw.mp3');
-        await fs.promises.writeFile(rawPath, Buffer.concat(buffers));
+    return {
+        buffer: Buffer.concat(nonEmpty),
+        engine: 'fast',
+        speed: clampedSpeed,
+        needsAtempo: Math.abs(clampedSpeed - 1.0) > 0.01,
+    };
+}
+
+/**
+ * In-memory Edge Neural TTS with socket reuse, single 3.5s timeout, and per-locale circuit breaker.
+ */
+async function synthesizeEdgeTtsBuffer({ text, voice, lang = 'vi', speed = 1.0 }) {
+    const cleanText = String(text || '').trim();
+    if (!cleanText) {
+        throw new Error('Cannot synthesize empty text');
+    }
+
+    const clampedSpeed = clampSpeed(speed);
+    const localeKey = lang === 'en' ? 'en' : 'vi';
+
+    if (Date.now() < (edgeCircuitUntil.get(localeKey) || 0)) {
+        return synthesizeGoogleTtsBuffer({ text: cleanText, lang, voice, speed: clampedSpeed });
+    }
+
+    const chosenVoice = voice && !String(voice).startsWith('google-')
+        ? voice
+        : (lang === 'en' ? EN_VOICES.aria.name : VI_VOICES.hoaimy.name);
+
+    try {
+        const tts = await getOrCreateEdgeClient(chosenVoice);
+        const { audioStream } = tts.toStream(escapeXml(cleanText), {
+            rate: speedToEdgeRate(clampedSpeed),
+        });
+
+        const buffer = await new Promise((resolve, reject) => {
+            const chunks = [];
+            let settled = false;
+
+            const cleanupListeners = () => {
+                clearTimeout(timer);
+                audioStream.off('data', onData);
+                audioStream.off('end', onEnd);
+                audioStream.off('error', onError);
+                audioStream.off('close', onClose);
+            };
+
+            const done = (err, result) => {
+                if (settled) return;
+                settled = true;
+                cleanupListeners();
+                if (err) {
+                    try {
+                        audioStream.destroy();
+                    } catch {}
+                    reject(err);
+                } else {
+                    resolve(result);
+                }
+            };
+
+            const onData = (chunk) => {
+                if (chunk && chunk.length > 0) {
+                    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+                }
+            };
+
+            const onEnd = () => {
+                const combined = Buffer.concat(chunks);
+                if (combined.length === 0) {
+                    return done(new Error('Edge TTS produced empty audio stream'));
+                }
+                done(null, combined);
+            };
+
+            const onClose = () => {
+                if (!settled) {
+                    const combined = Buffer.concat(chunks);
+                    if (combined.length > 0) {
+                        done(null, combined);
+                    } else {
+                        done(new Error('Edge TTS stream closed without audio'));
+                    }
+                }
+            };
+
+            const onError = (err) => {
+                done(err || new Error('Edge TTS stream error'));
+            };
+
+            const timer = setTimeout(() => {
+                done(new Error('Edge TTS synthesis timed out after 3.5s'));
+            }, EDGE_SYNTH_TIMEOUT_MS);
+
+            audioStream.on('data', onData);
+            audioStream.once('end', onEnd);
+            audioStream.once('error', onError);
+            audioStream.once('close', onClose);
+        });
+
+        touchEdgeClient(chosenVoice);
+        return {
+            buffer,
+            engine: 'edge',
+            speed: clampedSpeed,
+            needsAtempo: false,
+        };
+    } catch (err) {
+        evictEdgeClient(chosenVoice);
+        edgeCircuitUntil.set(localeKey, Date.now() + EDGE_CIRCUIT_TTL_MS);
+        console.warn(`⚠️ Edge TTS (${localeKey}) failed (${err?.message || err}); circuit open 120s, using Google Instant.`);
+        return synthesizeGoogleTtsBuffer({ text: cleanText, lang, voice, speed: clampedSpeed });
+    }
+}
+
+/**
+ * Unified zero-disk TTS buffer synthesizer.
+ */
+async function synthesizeTtsBuffer({ text, voice, lang = 'vi', speed = 1.0, engine = 'fast' }) {
+    const cleanText = String(text || '').trim();
+    if (!cleanText) {
+        throw new Error('Cannot synthesize empty text');
+    }
+
+    if (engine !== 'edge' || String(voice || '').startsWith('google-')) {
+        return synthesizeGoogleTtsBuffer({ text: cleanText, lang, voice, speed });
+    }
+
+    return synthesizeEdgeTtsBuffer({ text: cleanText, voice, lang, speed });
+}
+
+/**
+ * Write a synthesized TTS buffer to a temp MP3 file (applying atempo if needed).
+ */
+async function writeSynthesizedBufferToFile(synth, tempDir = null) {
+    const ownTempDir = !tempDir;
+    const workDir = tempDir || (await createTtsTempDir());
+    const cleanup = async () => {
+        await fs.promises.rm(workDir, { recursive: true, force: true }).catch(() => {});
+    };
+
+    try {
+        const rawPath = path.join(workDir, 'tts-raw.mp3');
+        await fs.promises.writeFile(rawPath, synth.buffer);
 
         let outPath = rawPath;
-        if (Math.abs(clampedSpeed - 1.0) > 0.01) {
-            const tempoPath = path.join(workDir, 'google-tempo.mp3');
-            await runFfmpegAtempo(rawPath, tempoPath, clampedSpeed);
+        if (synth.needsAtempo) {
+            const tempoPath = path.join(workDir, 'tts-tempo.mp3');
+            await runFfmpegAtempo(rawPath, tempoPath, synth.speed);
             outPath = tempoPath;
         }
 
         const stat = await fs.promises.stat(outPath);
         if (!stat || stat.size <= 0) {
-            throw new Error('Google TTS output file is empty');
+            throw new Error('TTS output file is empty');
         }
 
-        return { filePath: outPath, engine: 'google', cleanup };
+        return { filePath: outPath, engine: synth.engine, cleanup };
     } catch (err) {
         if (ownTempDir) {
             await cleanup();
@@ -477,86 +776,19 @@ async function synthesizeGoogleTtsToFile({ text, lang = 'vi', speed = 1.0, tempD
 }
 
 /**
- * Synthesize text to an MP3 file using Microsoft Edge TTS with automatic Google TTS fallback.
+ * Synthesize Google TTS to a temp MP3 file (delegates to synthesizeGoogleTtsBuffer).
  */
-async function synthesizeTtsToFile({ text, voice, lang = 'vi', speed = 1.0 }) {
-    const cleanText = String(text || '').trim();
-    if (!cleanText) {
-        throw new Error('Cannot synthesize empty text');
-    }
+async function synthesizeGoogleTtsToFile({ text, lang = 'vi', voice = null, speed = 1.0, tempDir = null }) {
+    const synth = await synthesizeGoogleTtsBuffer({ text, lang, voice, speed });
+    return writeSynthesizedBufferToFile(synth, tempDir);
+}
 
-    const clampedSpeed = clampSpeed(speed);
-    const chosenVoice = voice || (lang === 'en' ? EN_VOICES.aria.name : VI_VOICES.hoaimy.name);
-    const tempDir = await createTtsTempDir();
-    const cleanup = async () => {
-        await fs.promises.rm(tempDir, { recursive: true, force: true }).catch(() => {});
-    };
-
-    // 1. Attempt Microsoft Edge TTS (with 1 fast retry for intermittent "no turn.end" drops)
-    let edgeError = null;
-    const rate = speedToEdgeRate(clampedSpeed);
-    const escapedText = escapeXml(cleanText);
-    const maxEdgeAttempts = 2;
-
-    for (let attempt = 1; attempt <= maxEdgeAttempts; attempt++) {
-        const attemptDir = path.join(tempDir, `edge-${attempt}`);
-        await fs.promises.mkdir(attemptDir, { recursive: true });
-        const tts = new MsEdgeTTS({ connectionTimeoutMs: 6000, synthesisTimeoutMs: 7000 });
-        let timeoutHandle = null;
-
-        try {
-            const synthPromise = (async () => {
-                await tts.setMetadata(chosenVoice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
-                return tts.toFile(attemptDir, escapedText, { rate });
-            })();
-
-            const timeoutPromise = new Promise((_, reject) => {
-                timeoutHandle = setTimeout(() => {
-                    reject(new Error('Edge TTS synthesis timed out after 7s'));
-                }, 7000);
-            });
-
-            const result = await Promise.race([synthPromise, timeoutPromise]);
-            const audioFilePath = result?.audioFilePath;
-            if (!audioFilePath) {
-                throw new Error('Edge TTS did not return an audio file path');
-            }
-
-            const stat = await fs.promises.stat(audioFilePath);
-            if (!stat || stat.size <= 0) {
-                throw new Error('Edge TTS produced an empty audio file');
-            }
-
-            return { filePath: audioFilePath, engine: 'edge', cleanup };
-        } catch (err) {
-            edgeError = err;
-            await fs.promises.rm(attemptDir, { recursive: true, force: true }).catch(() => {});
-            if (attempt < maxEdgeAttempts) {
-                await new Promise(r => setTimeout(r, 200));
-            }
-        } finally {
-            if (timeoutHandle) clearTimeout(timeoutHandle);
-            try {
-                tts.close();
-            } catch {}
-        }
-    }
-
-    // 2. Fallback to Google Translate TTS
-    try {
-        console.warn(`⚠️ Edge TTS failed (${edgeError?.message || edgeError}), falling back to Google TTS.`);
-        return await synthesizeGoogleTtsToFile({
-            text: cleanText,
-            lang,
-            speed: clampedSpeed,
-            tempDir,
-        });
-    } catch (googleErr) {
-        await cleanup();
-        throw new Error(
-            `TTS synthesis failed (Edge: ${edgeError?.message || edgeError}; Google: ${googleErr?.message || googleErr})`
-        );
-    }
+/**
+ * Synthesize TTS to a temp MP3 file (delegates to synthesizeTtsBuffer).
+ */
+async function synthesizeTtsToFile({ text, voice, lang = 'vi', speed = 1.0, engine = 'fast' }) {
+    const synth = await synthesizeTtsBuffer({ text, voice, lang, speed, engine });
+    return writeSynthesizedBufferToFile(synth);
 }
 
 /**
@@ -589,7 +821,9 @@ async function handleAutoTtsMessage(client, message) {
     if (!cleanText) return;
 
     const settings = getUserTtsSettings(message.author.id);
-    const lang = settings.langMode === 'auto' ? detectLanguage(cleanText) : settings.langMode;
+    const lang = settings.langMode === 'auto'
+        ? resolveAutoLanguage(message.guild.id, message.author.id, cleanText)
+        : settings.langMode;
     const voice = lang === 'en' ? settings.enVoice : settings.viVoice;
 
     await voiceManager.enqueueItem(message.guild, vc, {
@@ -598,6 +832,7 @@ async function handleAutoTtsMessage(client, message) {
         voice,
         lang,
         speed: settings.speed,
+        engine: settings.engine,
         requestedBy: message.author.tag || message.author.username,
         message,
         title: `TTS: ${cleanText.slice(0, 40)}`,
@@ -609,6 +844,9 @@ module.exports = {
     EN_VOICES,
     DEFAULT_USER_TTS,
     resolveVoiceInput,
+    getGoogleAccentForVoice,
+    resolveAutoLanguage,
+    clearStickyLang,
     initTtsSettings,
     getUserTtsSettings,
     updateUserTtsSettings,
@@ -617,6 +855,9 @@ module.exports = {
     addAutoTtsChannel,
     removeAutoTtsChannel,
     clearAutoTtsChannels,
+    synthesizeGoogleTtsBuffer,
+    synthesizeEdgeTtsBuffer,
+    synthesizeTtsBuffer,
     synthesizeTtsToFile,
     synthesizeGoogleTtsToFile,
     handleAutoTtsMessage,

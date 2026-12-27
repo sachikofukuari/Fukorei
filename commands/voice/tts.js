@@ -4,11 +4,12 @@ const {
     PermissionFlagsBits,
     ChannelType,
 } = require('discord.js');
-const { sanitizeTtsText, detectLanguage } = require('../../utils/ttsLangDetect');
+const { sanitizeTtsText } = require('../../utils/ttsLangDetect');
 const {
     VI_VOICES,
     EN_VOICES,
     resolveVoiceInput,
+    resolveAutoLanguage,
     getUserTtsSettings,
     updateUserTtsSettings,
     getAutoTtsChannels,
@@ -37,7 +38,7 @@ module.exports = {
     name: 'tts',
     aliases: ['speak', 'saytts'],
     category: 'Voice',
-    description: 'text-to-speech in voice channel with free EN/VI neural voices',
+    description: 'text-to-speech in voice channel with instant Google & Edge neural voices',
     data: new SlashCommandBuilder()
         .setName('tts')
         .setDescription('text-to-speech in voice channel')
@@ -51,8 +52,21 @@ module.exports = {
                 )
         )
         .addSubcommand(sub =>
+            sub.setName('engine')
+                .setDescription('switch between fast Google Instant (~0.2s) and Edge Neural TTS')
+                .addStringOption(opt =>
+                    opt.setName('mode')
+                        .setDescription('TTS engine mode')
+                        .setRequired(true)
+                        .addChoices(
+                            { name: 'Fast — Google Instant (~0.2s, stable)', value: 'fast' },
+                            { name: 'Edge Neural (rich voices, higher latency)', value: 'edge' }
+                        )
+                )
+        )
+        .addSubcommand(sub =>
             sub.setName('voice')
-                .setDescription('set your preferred VI or EN neural voice')
+                .setDescription('set your preferred VI or EN voice')
                 .addStringOption(opt =>
                     opt.setName('language')
                         .setDescription('language to configure')
@@ -64,7 +78,7 @@ module.exports = {
                 )
                 .addStringOption(opt =>
                     opt.setName('voice')
-                        .setDescription('voice alias or Edge neural voice name (see /voices)')
+                        .setDescription('voice alias or name (see /voices)')
                         .setRequired(true)
                         .setAutocomplete(true)
                 )
@@ -176,7 +190,7 @@ module.exports = {
             subcommand = messageOrInteraction.options.getSubcommand();
         } else {
             const first = (args[0] || '').toLowerCase();
-            if (['voice', 'speed', 'lang', 'channel', 'settings'].includes(first)) {
+            if (['engine', 'voice', 'speed', 'lang', 'channel', 'settings'].includes(first)) {
                 subcommand = first;
             } else if (first === 'speak') {
                 subcommand = 'speak';
@@ -186,6 +200,23 @@ module.exports = {
             }
         }
 
+        // --- ENGINE ---
+        if (subcommand === 'engine') {
+            const mode = isInteraction
+                ? messageOrInteraction.options.getString('mode')
+                : (args[1] || '').toLowerCase();
+
+            if (!['fast', 'edge'].includes(mode)) {
+                return reply('engine mode must be `fast` or `edge`. usage: `f tts engine fast`', true);
+            }
+
+            await updateUserTtsSettings(user.id, { engine: mode });
+            const desc = mode === 'fast'
+                ? '**fast** (Google Instant ~0.2s, stable)'
+                : '**edge** (Edge Neural, rich voices, higher latency)';
+            return reply(`updated your TTS engine to ${desc}.`);
+        }
+
         // --- SETTINGS ---
         if (subcommand === 'settings') {
             const settings = getUserTtsSettings(user.id);
@@ -193,11 +224,15 @@ module.exports = {
             const channelText = autoChannels.length > 0
                 ? autoChannels.map(id => `<#${id}>`).join(', ')
                 : 'none configured';
+            const engineLabel = settings.engine === 'edge'
+                ? 'edge (neural)'
+                : 'fast (instant ~0.2s)';
 
             const embed = new EmbedBuilder()
                 .setColor('#ddbec3')
                 .setTitle(`TTS settings for ${user.username}`)
                 .addFields(
+                    { name: 'Engine', value: `\`${engineLabel}\``, inline: true },
                     { name: 'Vietnamese Voice', value: `\`${settings.viVoice}\``, inline: true },
                     { name: 'English Voice', value: `\`${settings.enVoice}\``, inline: true },
                     { name: 'Speed', value: `\`${settings.speed}x\``, inline: true },
@@ -244,9 +279,13 @@ module.exports = {
             const patch = targetLang === 'en'
                 ? { enVoice: resolved.voice.name }
                 : { viVoice: resolved.voice.name };
+            patch.engine = resolved.voice.engine === 'edge' ? 'edge' : 'fast';
             await updateUserTtsSettings(user.id, patch);
 
-            return reply(`updated your **${targetLang.toUpperCase()}** TTS voice to **${resolved.voice.label}** (\`${resolved.voice.name}\`).`);
+            const edgeNote = patch.engine === 'edge'
+                ? ' *(use `f tts engine fast` for ~0.2s instant mode)*'
+                : '';
+            return reply(`updated your **${targetLang.toUpperCase()}** TTS voice to **${resolved.voice.label}** (\`${resolved.voice.name}\`).${edgeNote}`);
         }
 
         // --- SPEED ---
@@ -380,7 +419,9 @@ module.exports = {
         }
 
         const settings = getUserTtsSettings(user.id);
-        const lang = settings.langMode === 'auto' ? detectLanguage(cleanText) : settings.langMode;
+        const lang = settings.langMode === 'auto'
+            ? resolveAutoLanguage(guild.id, user.id, cleanText)
+            : settings.langMode;
         const voice = lang === 'en' ? settings.enVoice : settings.viVoice;
 
         if (isInteraction) {
@@ -393,6 +434,7 @@ module.exports = {
             voice,
             lang,
             speed: settings.speed,
+            engine: settings.engine,
             requestedBy: user.tag || user.username,
             message: isInteraction ? null : messageOrInteraction,
             title: `TTS: ${cleanText.slice(0, 40)}`,
