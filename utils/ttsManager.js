@@ -1,5 +1,4 @@
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
 const { execFile } = require('child_process');
 const axios = require('axios');
@@ -10,7 +9,13 @@ const TtsSetting = require('../schema/ttssettingschema');
 const GuildTtsConfig = require('../schema/guildttsschema');
 const { sanitizeTtsText, detectLanguage } = require('./ttsLangDetect');
 const { isCommandDisabled } = require('./adminManager');
-const { getFfmpegPath } = require('./binaryResolver');
+const { getFfmpegPath, getAppTempRoot, getChildProcessEnv } = require('./binaryResolver');
+
+async function createTtsTempDir() {
+    const root = getAppTempRoot();
+    await fs.promises.mkdir(root, { recursive: true });
+    return fs.promises.mkdtemp(path.join(root, 'fukorei-tts-'));
+}
 
 const VI_VOICES = {
     hoaimy: {
@@ -387,7 +392,7 @@ function runFfmpegAtempo(rawPath, outPath, speed) {
                 '4',
                 outPath,
             ],
-            { shell: false, timeout: 15000, maxBuffer: 1024 * 1024 },
+            { shell: false, timeout: 15000, maxBuffer: 1024 * 1024, env: getChildProcessEnv() },
             (err, _stdout, stderr) => {
                 if (err) {
                     const detail = (stderr || err.message || '').toString().slice(0, 300);
@@ -405,7 +410,7 @@ function runFfmpegAtempo(rawPath, outPath, speed) {
 async function synthesizeGoogleTtsToFile({ text, lang = 'vi', speed = 1.0, tempDir = null }) {
     const clampedSpeed = clampSpeed(speed);
     const ownTempDir = !tempDir;
-    const workDir = tempDir || (await fs.promises.mkdtemp(path.join(os.tmpdir(), 'fukorei-tts-')));
+    const workDir = tempDir || (await createTtsTempDir());
     const cleanup = async () => {
         await fs.promises.rm(workDir, { recursive: true, force: true }).catch(() => {});
     };
@@ -482,7 +487,7 @@ async function synthesizeTtsToFile({ text, voice, lang = 'vi', speed = 1.0 }) {
 
     const clampedSpeed = clampSpeed(speed);
     const chosenVoice = voice || (lang === 'en' ? EN_VOICES.aria.name : VI_VOICES.hoaimy.name);
-    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'fukorei-tts-'));
+    const tempDir = await createTtsTempDir();
     const cleanup = async () => {
         await fs.promises.rm(tempDir, { recursive: true, force: true }).catch(() => {});
     };

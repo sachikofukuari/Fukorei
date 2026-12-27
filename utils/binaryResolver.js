@@ -5,12 +5,16 @@ const { spawnSync } = require('child_process');
 const axios = require('axios');
 
 const PROJECT_CACHE_DIR = path.resolve(__dirname, '../.cache/bin');
+const PROJECT_TMP_DIR = path.resolve(__dirname, '../.cache/tmp');
+const PROJECT_XDG_CACHE_DIR = path.resolve(__dirname, '../.cache/xdg');
 const TMP_CACHE_DIR = path.join(os.tmpdir(), 'fukorei-bin');
 const REPO_BIN_DIR = path.resolve(__dirname, '../bin');
 
 const pathCheckCache = new Map();
 const warnedEnvKeys = new Set();
 
+let cachedAppTempRoot = null;
+let cachedXdgCacheDir = null;
 let cachedFfmpegPath = null;
 let cachedFfprobePath = null;
 let cachedYtdlpRunner = null;
@@ -46,6 +50,7 @@ function isExecutable(cmd, args = ['--version']) {
             timeout: 15000,
             stdio: 'ignore',
             windowsHide: true,
+            env: getChildProcessEnv(),
         });
         return !res.error && res.status === 0;
     } catch {
@@ -91,6 +96,77 @@ function isWritableDir(dirPath) {
     } catch {
         return false;
     }
+}
+
+function getAppTempRoot() {
+    const envDir = process.env.BOT_TMP_DIR?.trim();
+    if (envDir && isWritableDir(envDir)) {
+        return envDir;
+    }
+
+    if (cachedAppTempRoot) {
+        try {
+            fs.mkdirSync(cachedAppTempRoot, { recursive: true });
+        } catch {}
+        return cachedAppTempRoot;
+    }
+
+    if (isWritableDir(PROJECT_TMP_DIR)) {
+        cachedAppTempRoot = PROJECT_TMP_DIR;
+        return cachedAppTempRoot;
+    }
+
+    return os.tmpdir();
+}
+
+function getChildProcessEnv() {
+    const tmpRoot = getAppTempRoot();
+    if (cachedXdgCacheDir === null) {
+        cachedXdgCacheDir = isWritableDir(PROJECT_XDG_CACHE_DIR) ? PROJECT_XDG_CACHE_DIR : '';
+    }
+    const xdgCache = cachedXdgCacheDir || tmpRoot;
+    if (cachedXdgCacheDir) {
+        try {
+            fs.mkdirSync(cachedXdgCacheDir, { recursive: true });
+        } catch {}
+    }
+    return {
+        ...process.env,
+        TMPDIR: tmpRoot,
+        TEMP: tmpRoot,
+        TMP: tmpRoot,
+        XDG_CACHE_HOME: xdgCache,
+    };
+}
+
+function cleanupStaleTemp(maxAgeMs = 0) {
+    let removed = 0;
+    try {
+        const tmpRoot = getAppTempRoot();
+        const isSystemTmp = path.resolve(tmpRoot) === path.resolve(os.tmpdir());
+        const pattern = isSystemTmp
+            ? /^fukorei-(dl|aud|play|clip|tts)-/
+            : /^(fukorei-(dl|aud|play|clip|tts)-|_MEI)/;
+
+        if (!fs.existsSync(tmpRoot)) {
+            return { removed: 0 };
+        }
+
+        const now = Date.now();
+        const entries = fs.readdirSync(tmpRoot);
+        for (const name of entries) {
+            if (!pattern.test(name)) continue;
+            const entryPath = path.join(tmpRoot, name);
+            try {
+                const stat = fs.lstatSync(entryPath);
+                if (maxAgeMs <= 0 || now - stat.mtimeMs >= maxAgeMs) {
+                    fs.rmSync(entryPath, { recursive: true, force: true });
+                    removed += 1;
+                }
+            } catch {}
+        }
+    } catch {}
+    return { removed };
 }
 
 function getWritableBinDirs() {
@@ -439,6 +515,7 @@ async function ensureYtdlpPath() {
  * Non-blocking startup / postinstall warm-up so yt-dlp, ffmpeg, and ffprobe are ready.
  */
 async function warmupBinaries() {
+    const swept = cleanupStaleTemp(0);
     const ffmpeg = getFfmpegPath();
     const ffprobe = getFfprobePath();
     let ytdlpLabel = 'unavailable';
@@ -453,13 +530,17 @@ async function warmupBinaries() {
         const { getCookiesStatus } = require('./ytdlpHelper');
         cookiesStatus = getCookiesStatus();
     } catch {}
+    const cleanedNote = swept.removed > 0 ? ` (cleaned ${swept.removed} stale temp)` : '';
     console.log(
-        `🛠️ Media binaries ready [${getPlatformTag()}] — yt-dlp: ${ytdlpLabel} | ffmpeg: ${ffmpeg} | ffprobe: ${ffprobe} | cookies: ${cookiesStatus}`
+        `🛠️ Media binaries ready [${getPlatformTag()}] — yt-dlp: ${ytdlpLabel} | ffmpeg: ${ffmpeg} | ffprobe: ${ffprobe} | cookies: ${cookiesStatus} | tmp: ${getAppTempRoot()}${cleanedNote}`
     );
     return { ytdlp: ytdlpLabel, ffmpeg, ffprobe, cookiesStatus };
 }
 
 module.exports = {
+    getAppTempRoot,
+    getChildProcessEnv,
+    cleanupStaleTemp,
     getFfmpegPath,
     getFfprobePath,
     getFfmpegLocationForYtdlp,

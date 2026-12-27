@@ -7,11 +7,19 @@ const crypto = require('crypto');
 const { execFile } = require('child_process');
 const axios = require('axios');
 const {
+    getAppTempRoot,
+    getChildProcessEnv,
     getFfmpegPath: resolveFfmpegPath,
     getFfprobePath: resolveFfprobePath,
     getFfmpegLocationForYtdlp,
     ensureYtdlpCommand,
 } = require('./binaryResolver');
+
+async function createTempDir(prefix) {
+    const root = getAppTempRoot();
+    await fs.promises.mkdir(root, { recursive: true });
+    return fs.promises.mkdtemp(path.join(root, prefix));
+}
 
 const PLAYABLE_EXTENSIONS = new Set([
     '.mp3',
@@ -40,7 +48,7 @@ function getFfprobePath() {
 }
 
 function getYtdlpRuntimeArgs() {
-    const args = ['--js-runtimes', `node:${process.execPath}`];
+    const args = ['--no-cache-dir', '--js-runtimes', `node:${process.execPath}`];
     try {
         const ffmpegDir = getFfmpegLocationForYtdlp();
         if (ffmpegDir) {
@@ -161,6 +169,7 @@ function runProcess(binary, args, { timeout = 30000, maxBuffer = 8 * 1024 * 1024
                 timeout,
                 maxBuffer,
                 windowsHide: true,
+                env: getChildProcessEnv(),
             },
             (err, stdout, stderr) => {
                 if (err) {
@@ -467,6 +476,12 @@ async function transcodeVideoToFit(inputPath, outputPath, durationSec, maxBytes,
     return stat.size;
 }
 
+function buildVideoFormatSelector(maxBytes) {
+    const capM = Math.max(5, Math.floor(maxBytes / (1024 * 1024)));
+    const maxHeight = maxBytes <= 12 * 1024 * 1024 ? 720 : 1080;
+    return `bestvideo[vcodec^=avc1][ext=mp4][height<=${maxHeight}][filesize<=${capM}M]+bestaudio[ext=m4a]/best[vcodec^=avc1][ext=mp4][filesize<=${capM}M]/bestvideo[vcodec^=avc1][ext=mp4][height<=${maxHeight}]+bestaudio[ext=m4a]/best[vcodec^=avc1][ext=mp4][height<=${maxHeight}]/bv*[ext=mp4][height<=${maxHeight}]+ba[ext=m4a]/b[ext=mp4][height<=${maxHeight}]/bv*[height<=${maxHeight}]+ba/b[height<=${maxHeight}]/bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b`;
+}
+
 /**
  * Download a video via yt-dlp and compress/transcode to H.264 MP4 within Discord's guild upload limit.
  */
@@ -485,15 +500,14 @@ async function downloadVideoForDiscord(rawUrl, maxBytes) {
         throw new Error('video is longer than 10 minutes (max supported for discord upload).');
     }
 
-    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'fukorei-dl-'));
+    const tempDir = await createTempDir('fukorei-dl-');
     const cleanup = async () => {
         await fs.promises.rm(tempDir, { recursive: true, force: true }).catch(() => {});
     };
 
     try {
         const ytdlp = await ensureYtdlpCommand();
-        const formatSelector =
-            'bestvideo[vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]/best[vcodec^=avc1][ext=mp4]/bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b';
+        const formatSelector = buildVideoFormatSelector(maxBytes);
         const args = [
             ...ytdlp.prefixArgs,
             ...getCookieArgs(),
@@ -534,6 +548,7 @@ async function downloadVideoForDiscord(rawUrl, maxBytes) {
             finalPath = outPath1;
 
             if (finalSize > maxBytes) {
+                await fs.promises.rm(outPath1, { force: true }).catch(() => {});
                 const outPath2 = path.join(tempDir, 'output-tight.mp4');
                 finalSize = await transcodeVideoToFit(downloadedPath, outPath2, duration, maxBytes, 0.72, 640);
                 finalPath = outPath2;
@@ -544,6 +559,10 @@ async function downloadVideoForDiscord(rawUrl, maxBytes) {
                     `video could not be compressed under the ${(maxBytes / (1024 * 1024)).toFixed(1)}MB upload limit.`
                 );
             }
+        }
+
+        if (finalPath !== downloadedPath && finalSize <= maxBytes) {
+            await fs.promises.rm(downloadedPath, { force: true }).catch(() => {});
         }
 
         return {
@@ -579,7 +598,7 @@ async function downloadAudioForDiscord(rawUrl, maxBytes) {
         throw new Error('audio is longer than 30 minutes (max supported for discord upload).');
     }
 
-    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'fukorei-aud-'));
+    const tempDir = await createTempDir('fukorei-aud-');
     const cleanup = async () => {
         await fs.promises.rm(tempDir, { recursive: true, force: true }).catch(() => {});
     };
@@ -643,6 +662,7 @@ async function downloadAudioForDiscord(rawUrl, maxBytes) {
                     `audio could not be compressed under the ${(maxBytes / (1024 * 1024)).toFixed(1)}MB upload limit.`
                 );
             }
+            await fs.promises.rm(downloadedPath, { force: true }).catch(() => {});
         }
 
         return {
@@ -677,7 +697,7 @@ async function downloadAudioForPlayback(rawUrl) {
         throw new Error('media is longer than 60 minutes (max supported for voice playback).');
     }
 
-    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'fukorei-play-'));
+    const tempDir = await createTempDir('fukorei-play-');
     const cleanup = async () => {
         await fs.promises.rm(tempDir, { recursive: true, force: true }).catch(() => {});
     };
@@ -856,6 +876,7 @@ async function cutAudioFileToMp3(inputPath, tempDir, { startSec, endSec, maxByte
     let stat = await fs.promises.stat(outPath);
 
     if (stat.size > maxBytes) {
+        await fs.promises.rm(outPath, { force: true }).catch(() => {});
         const tightKbps = Math.max(32, Math.floor((maxBytes * 8 * 0.80) / effectiveDuration / 1000));
         outPath = path.join(tempDir, 'clip-tight.mp3');
         await runProcess(getFfmpegPath(), buildArgs(tightKbps, outPath), { timeout: 180000 });
@@ -866,6 +887,8 @@ async function cutAudioFileToMp3(inputPath, tempDir, { startSec, endSec, maxByte
             );
         }
     }
+
+    await fs.promises.rm(inputPath, { force: true }).catch(() => {});
 
     const outProbed = await probeMediaFile(outPath);
     return {
@@ -888,7 +911,7 @@ async function clipAudioFromAttachment(attachment, startSec, endSec, maxBytes) {
         throw new Error(validation.error);
     }
 
-    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'fukorei-clip-'));
+    const tempDir = await createTempDir('fukorei-clip-');
     const cleanup = async () => {
         await fs.promises.rm(tempDir, { recursive: true, force: true }).catch(() => {});
     };
@@ -991,7 +1014,7 @@ async function clipAudioFromUrl(rawUrl, startSec, endSec, maxBytes) {
     }
 
     const effectiveEnd = info.duration > 0 ? Math.min(endSec, info.duration) : endSec;
-    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'fukorei-clip-'));
+    const tempDir = await createTempDir('fukorei-clip-');
     const cleanup = async () => {
         await fs.promises.rm(tempDir, { recursive: true, force: true }).catch(() => {});
     };
@@ -1100,6 +1123,7 @@ module.exports = {
     extractPlayableAttachment,
     probeMediaInfo,
     probeMediaFile,
+    buildVideoFormatSelector,
     transcodeVideoToFit,
     downloadVideoForDiscord,
     downloadAudioForDiscord,
