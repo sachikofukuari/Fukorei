@@ -11,8 +11,8 @@ const {
     entersState,
 } = require('@discordjs/voice');
 
-const { synthesizeTtsBuffer } = require('./ttsManager');
-const { getFfmpegPath, getChildProcessEnv } = require('./binaryResolver');
+const { synthesizeTtsBuffer, synthesizeTtsPlayback } = require('./ttsManager');
+const { getFfmpegPath, getChildProcessEnv, ensureYtdlpCommand } = require('./binaryResolver');
 const { isOwner } = require('./adminManager');
 
 const IDLE_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
@@ -78,6 +78,7 @@ function createGuildState(guildId) {
         queue: [],
         current: null,
         currentFfmpeg: null,
+        currentHelperProc: null,
         currentSkipped: false,
         processing: false,
         idleTimer: null,
@@ -99,6 +100,8 @@ function cleanupState(guildId) {
 
     killFfmpeg(state.currentFfmpeg);
     state.currentFfmpeg = null;
+    killFfmpeg(state.currentHelperProc);
+    state.currentHelperProc = null;
 
     const queuedItems = state.queue.splice(0, state.queue.length);
     for (const item of queuedItems) {
@@ -260,6 +263,10 @@ function runFfmpegPlayback(state, ffmpeg) {
             if (state.currentFfmpeg === ffmpeg) {
                 state.currentFfmpeg = null;
             }
+            if (state.currentHelperProc) {
+                killFfmpeg(state.currentHelperProc);
+                state.currentHelperProc = null;
+            }
             resolve(outcome);
         };
 
@@ -391,11 +398,20 @@ function playFfmpegStream(state, ffmpegArgs) {
     return runFfmpegPlayback(state, ffmpeg);
 }
 
-function playFfmpegBuffer(state, inputBuffer, { speed = 1.0, needsAtempo = false } = {}) {
+async function playFfmpegInput(state, { buffer = null, stream = null, format = 'mp3', speed = 1.0, needsAtempo = false } = {}) {
     const ffmpegArgs = [
         '-hide_banner',
         '-loglevel',
         'error',
+        '-fflags',
+        'nobuffer',
+        '-flags',
+        'low_delay',
+        '-probesize',
+        '32',
+        '-analyzeduration',
+        '0',
+        ...(format ? ['-f', format] : []),
         '-i',
         'pipe:0',
         '-vn',
@@ -416,7 +432,104 @@ function playFfmpegBuffer(state, inputBuffer, { speed = 1.0, needsAtempo = false
     });
 
     ffmpeg.stdin.on('error', () => {});
-    ffmpeg.stdin.end(inputBuffer);
+
+    if (buffer) {
+        ffmpeg.stdin.end(buffer);
+        return runFfmpegPlayback(state, ffmpeg);
+    }
+
+    if (stream) {
+        stream.on('error', () => {
+            try { ffmpeg.stdin.destroy(); } catch {}
+            try { killFfmpeg(ffmpeg); } catch {}
+        });
+        stream.pipe(ffmpeg.stdin);
+        const cleanupStream = () => {
+            try {
+                if (!stream.destroyed) stream.destroy();
+            } catch {}
+        };
+        const outcome = await runFfmpegPlayback(state, ffmpeg);
+        cleanupStream();
+        return outcome;
+    }
+
+    try { ffmpeg.stdin.end(); } catch {}
+    return runFfmpegPlayback(state, ffmpeg);
+}
+
+function playFfmpegBuffer(state, inputBuffer, opts = {}) {
+    return playFfmpegInput(state, { buffer: inputBuffer, format: 'mp3', ...opts });
+}
+
+async function playYtdlpPipe(state, originalUrl) {
+    const { getCookieArgs, getYtdlpRuntimeArgs } = require('./ytdlpHelper');
+    const ytdlp = await ensureYtdlpCommand();
+    const yt = spawn(
+        ytdlp.command,
+        [
+            ...ytdlp.prefixArgs,
+            ...getCookieArgs(),
+            ...getYtdlpRuntimeArgs(),
+            '--quiet',
+            '--no-warnings',
+            '--no-playlist',
+            '--playlist-items',
+            '1',
+            '-f',
+            'bestaudio/best',
+            '-o',
+            '-',
+            '--',
+            originalUrl,
+        ],
+        {
+            shell: false,
+            windowsHide: true,
+            stdio: ['ignore', 'pipe', 'pipe'],
+            env: getChildProcessEnv(),
+        }
+    );
+
+    state.currentHelperProc = yt;
+
+    const ffmpeg = spawn(
+        resolveFfmpegPath(),
+        [
+            '-hide_banner',
+            '-loglevel',
+            'error',
+            '-i',
+            'pipe:0',
+            '-vn',
+            '-analyzeduration',
+            '0',
+            '-f',
+            's16le',
+            '-ar',
+            '48000',
+            '-ac',
+            '2',
+            'pipe:1',
+        ],
+        {
+            shell: false,
+            windowsHide: true,
+            stdio: ['pipe', 'pipe', 'pipe'],
+            env: getChildProcessEnv(),
+        }
+    );
+
+    yt.on('error', () => {
+        try { ffmpeg.stdin.destroy(); } catch {}
+        killFfmpeg(ffmpeg);
+    });
+    yt.stdout.on('error', () => {});
+    yt.stderr.on('error', () => {});
+    yt.stderr.resume();
+    ffmpeg.stdin.on('error', () => {});
+
+    yt.stdout.pipe(ffmpeg.stdin);
 
     return runFfmpegPlayback(state, ffmpeg);
 }
@@ -457,7 +570,7 @@ async function processQueue(guildId) {
             if (item.type === 'tts') {
                 let reactPromise = null;
                 try {
-                    const synth = await (item.audioPromise || synthesizeTtsBuffer({
+                    const synth = await (item.audioPromise || synthesizeTtsPlayback({
                         text: item.text,
                         voice: item.voice,
                         lang: item.lang,
@@ -476,7 +589,10 @@ async function processQueue(guildId) {
                         ? item.message.react('🗣️').then(() => true).catch(() => false)
                         : Promise.resolve(false);
 
-                    const outcome = await playFfmpegBuffer(state, synth.buffer, {
+                    const outcome = await playFfmpegInput(state, {
+                        buffer: synth.buffer,
+                        stream: synth.stream,
+                        format: synth.format || 'mp3',
                         speed: synth.speed,
                         needsAtempo: synth.needsAtempo,
                     });
@@ -578,6 +694,53 @@ async function processQueue(guildId) {
                     await safeCleanup(item.cleanup);
                     state.current = null;
                 }
+            } else if (item.type === 'stream') {
+                try {
+                    const { validateMediaUrl, sanitizeHttpHeaders } = require('./ytdlpHelper');
+                    const validation = await validateMediaUrl(item.streamUrl);
+                    if (!validation.ok) {
+                        throw new Error(validation.error || 'Invalid stream URL');
+                    }
+                    const headerStr = sanitizeHttpHeaders(item.headers);
+                    const ffmpegArgs = [
+                        '-hide_banner',
+                        '-loglevel',
+                        'error',
+                        '-reconnect',
+                        '1',
+                        '-reconnect_streamed',
+                        '1',
+                        '-reconnect_delay_max',
+                        '5',
+                        ...(headerStr ? ['-headers', headerStr] : []),
+                        '-i',
+                        validation.url,
+                        '-vn',
+                        '-analyzeduration',
+                        '0',
+                        '-probesize',
+                        '32768',
+                        '-f',
+                        's16le',
+                        '-ar',
+                        '48000',
+                        '-ac',
+                        '2',
+                        'pipe:1',
+                    ];
+                    const outcome = await playFfmpegStream(state, ffmpegArgs);
+                    if (!outcome.ok && !outcome.skipped && !state.destroyed && item.originalUrl) {
+                        console.warn(
+                            `Direct stream failed in guild ${guildId} (${outcome.error?.message || 'unknown error'}); falling back to yt-dlp pipe.`
+                        );
+                        await playYtdlpPipe(state, item.originalUrl);
+                    }
+                } catch (err) {
+                    console.error(`Stream playback error in guild ${guildId}:`, err?.message || err);
+                } finally {
+                    await safeCleanup(item.cleanup);
+                    state.current = null;
+                }
             } else {
                 await safeCleanup(item.cleanup);
                 state.current = null;
@@ -661,16 +824,17 @@ async function enqueueItem(guild, voiceChannel, item) {
 
     clearTimers(state);
 
-    // Prefetch TTS audio in parallel with VC join or short queue
-    if (item.type === 'tts' && state.queue.length < 2) {
-        prefetchTtsItem(item);
-    }
-
     // Join or move to the requested voice channel if needed
     const needsJoin =
         !state.connection ||
         state.connection.state.status === VoiceConnectionStatus.Destroyed ||
         state.channelId !== voiceChannel.id;
+
+    // Prefetch TTS audio only when joining VC or waiting behind another queued item;
+    // when already connected and idle, let processQueue stream straight from HTTP for minimum TTFB.
+    if (item.type === 'tts' && state.queue.length < 2 && (needsJoin || state.processing || state.queue.length > 0)) {
+        prefetchTtsItem(item);
+    }
 
     if (needsJoin) {
         try {
@@ -708,6 +872,8 @@ function skip(guildId) {
     const skippedTitle = state.current?.title || 'current track';
     state.currentSkipped = true;
     killFfmpeg(state.currentFfmpeg);
+    killFfmpeg(state.currentHelperProc);
+    state.currentHelperProc = null;
     try {
         state.player.stop(true);
     } catch {}
@@ -730,6 +896,8 @@ function stop(guildId) {
     if (hadCurrent) {
         state.currentSkipped = true;
         killFfmpeg(state.currentFfmpeg);
+        killFfmpeg(state.currentHelperProc);
+        state.currentHelperProc = null;
         try {
             state.player.stop(true);
         } catch {}
@@ -805,5 +973,6 @@ module.exports = {
     resolveFfmpegPath,
     canControlVoice,
     playFfmpegStream,
+    playFfmpegInput,
     playFfmpegBuffer,
 };

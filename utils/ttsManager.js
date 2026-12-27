@@ -2,6 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const https = require('https');
 const { execFile } = require('child_process');
+const { PassThrough } = require('stream');
 const axios = require('axios');
 const mongoose = require('mongoose');
 const { MsEdgeTTS, OUTPUT_FORMAT } = require('msedge-tts');
@@ -175,6 +176,50 @@ const userStickyLang = new Map();
 const edgeCircuitUntil = new Map();
 // Map<voiceName, { tts: MsEdgeTTS, idleTimer: NodeJS.Timeout | null }>
 const edgeClientPool = new Map();
+
+// Bounded in-memory LRU cache for synthesized TTS MP3 buffers
+const TTS_CACHE_MAX_ENTRIES = 150;
+const TTS_CACHE_MAX_BYTES = 6 * 1024 * 1024;
+const TTS_CACHE_MAX_ITEM_BYTES = 256 * 1024;
+const ttsBufferCache = new Map();
+let ttsCacheBytes = 0;
+
+function getCachedTtsBuffer(key) {
+    const buf = ttsBufferCache.get(key);
+    if (!buf) return null;
+    ttsBufferCache.delete(key);
+    ttsBufferCache.set(key, buf);
+    return buf;
+}
+
+function setCachedTtsBuffer(key, buf) {
+    if (!buf || !Buffer.isBuffer(buf) || buf.length === 0 || buf.length > TTS_CACHE_MAX_ITEM_BYTES) {
+        return;
+    }
+    const existing = ttsBufferCache.get(key);
+    if (existing) {
+        ttsCacheBytes -= existing.length;
+        ttsBufferCache.delete(key);
+    }
+    ttsBufferCache.set(key, buf);
+    ttsCacheBytes += buf.length;
+
+    while (ttsBufferCache.size > TTS_CACHE_MAX_ENTRIES || ttsCacheBytes > TTS_CACHE_MAX_BYTES) {
+        const oldestKey = ttsBufferCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        const oldestBuf = ttsBufferCache.get(oldestKey);
+        ttsBufferCache.delete(oldestKey);
+        if (oldestBuf) {
+            ttsCacheBytes -= oldestBuf.length;
+        }
+    }
+    if (ttsCacheBytes < 0) ttsCacheBytes = 0;
+}
+
+function clearTtsCache() {
+    ttsBufferCache.clear();
+    ttsCacheBytes = 0;
+}
 
 function clampSpeed(speed) {
     const num = Number(speed);
@@ -577,13 +622,26 @@ async function getOrCreateEdgeClient(voiceName) {
  * Zero-disk in-memory TTS synthesis via keep-alive Google Translate TTS.
  */
 async function synthesizeGoogleTtsBuffer({ text, lang = 'vi', voice = null, speed = 1.0 }) {
+    const cleanText = String(text || '').trim();
     const clampedSpeed = clampSpeed(speed);
-    const chunks = splitTextIntoChunks(text, 180);
+    const chunks = splitTextIntoChunks(cleanText, 180);
     if (chunks.length === 0) {
         throw new Error('Empty TTS text');
     }
 
     const tl = getGoogleAccentForVoice(voice, lang);
+    const cacheKey = `fast|${tl}|${cleanText}`;
+    const cached = getCachedTtsBuffer(cacheKey);
+    if (cached) {
+        return {
+            buffer: cached,
+            engine: 'fast',
+            speed: clampedSpeed,
+            needsAtempo: Math.abs(clampedSpeed - 1.0) > 0.01,
+            cached: true,
+        };
+    }
+
     const buffers = await Promise.all(
         chunks.map(async (chunk) => {
             const res = await googleTtsHttp.get('https://translate.google.com/translate_tts', {
@@ -610,11 +668,15 @@ async function synthesizeGoogleTtsBuffer({ text, lang = 'vi', voice = null, spee
         throw new Error('Google TTS returned empty audio');
     }
 
+    const combined = Buffer.concat(nonEmpty);
+    setCachedTtsBuffer(cacheKey, combined);
+
     return {
-        buffer: Buffer.concat(nonEmpty),
+        buffer: combined,
         engine: 'fast',
         speed: clampedSpeed,
         needsAtempo: Math.abs(clampedSpeed - 1.0) > 0.01,
+        cached: false,
     };
 }
 
@@ -629,14 +691,25 @@ async function synthesizeEdgeTtsBuffer({ text, voice, lang = 'vi', speed = 1.0 }
 
     const clampedSpeed = clampSpeed(speed);
     const localeKey = lang === 'en' ? 'en' : 'vi';
+    const chosenVoice = voice && !String(voice).startsWith('google-')
+        ? voice
+        : (lang === 'en' ? EN_VOICES.aria.name : VI_VOICES.hoaimy.name);
+
+    const cacheKey = `edge|${chosenVoice}|${clampedSpeed}|${cleanText}`;
+    const cached = getCachedTtsBuffer(cacheKey);
+    if (cached) {
+        return {
+            buffer: cached,
+            engine: 'edge',
+            speed: clampedSpeed,
+            needsAtempo: false,
+            cached: true,
+        };
+    }
 
     if (Date.now() < (edgeCircuitUntil.get(localeKey) || 0)) {
         return synthesizeGoogleTtsBuffer({ text: cleanText, lang, voice, speed: clampedSpeed });
     }
-
-    const chosenVoice = voice && !String(voice).startsWith('google-')
-        ? voice
-        : (lang === 'en' ? EN_VOICES.aria.name : VI_VOICES.hoaimy.name);
 
     try {
         const tts = await getOrCreateEdgeClient(chosenVoice);
@@ -709,12 +782,14 @@ async function synthesizeEdgeTtsBuffer({ text, voice, lang = 'vi', speed = 1.0 }
             audioStream.once('close', onClose);
         });
 
+        setCachedTtsBuffer(cacheKey, buffer);
         touchEdgeClient(chosenVoice);
         return {
             buffer,
             engine: 'edge',
             speed: clampedSpeed,
             needsAtempo: false,
+            cached: false,
         };
     } catch (err) {
         evictEdgeClient(chosenVoice);
@@ -738,6 +813,129 @@ async function synthesizeTtsBuffer({ text, voice, lang = 'vi', speed = 1.0, engi
     }
 
     return synthesizeEdgeTtsBuffer({ text: cleanText, voice, lang, speed });
+}
+
+/**
+ * Low-latency TTS playback synthesizer: serves RAM LRU hits immediately, streams
+ * single-chunk Google Instant TTS directly over HTTP while populating the cache,
+ * and falls back to buffered synthesis for multi-chunk Google or Edge Neural TTS.
+ */
+async function synthesizeTtsPlayback({ text, voice, lang = 'vi', speed = 1.0, engine = 'fast' }) {
+    const cleanText = String(text || '').trim();
+    if (!cleanText) {
+        throw new Error('Cannot synthesize empty text');
+    }
+
+    const clampedSpeed = clampSpeed(speed);
+    const needsAtempo = Math.abs(clampedSpeed - 1.0) > 0.01;
+
+    if (engine !== 'edge' || String(voice || '').startsWith('google-')) {
+        const tl = getGoogleAccentForVoice(voice, lang);
+        const cacheKey = `fast|${tl}|${cleanText}`;
+        const cached = getCachedTtsBuffer(cacheKey);
+        if (cached) {
+            return {
+                buffer: cached,
+                format: 'mp3',
+                engine: 'fast',
+                speed: clampedSpeed,
+                needsAtempo,
+                cached: true,
+            };
+        }
+
+        const chunks = splitTextIntoChunks(cleanText, 180);
+        if (chunks.length === 1) {
+            const res = await googleTtsHttp.get('https://translate.google.com/translate_tts', {
+                params: {
+                    ie: 'UTF-8',
+                    q: chunks[0],
+                    tl,
+                    client: 'tw-ob',
+                },
+                responseType: 'stream',
+            });
+
+            const contentType = String(res.headers?.['content-type'] || '').toLowerCase();
+            if (contentType.includes('text/html')) {
+                try { res.data.destroy(); } catch {}
+                throw new Error('Google TTS returned HTML instead of audio (possible rate limit)');
+            }
+
+            const pass = new PassThrough();
+            let firstChunk = true;
+            const captured = [];
+            let capturedBytes = 0;
+            let cacheable = true;
+
+            res.data.on('data', (chunk) => {
+                const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                if (firstChunk) {
+                    firstChunk = false;
+                    if (buf.subarray(0, 64).toString('utf8').trimStart().startsWith('<')) {
+                        try { res.data.destroy(); } catch {}
+                        pass.destroy(new Error('Google TTS returned HTML instead of audio (possible rate limit)'));
+                        return;
+                    }
+                }
+                if (cacheable) {
+                    capturedBytes += buf.length;
+                    if (capturedBytes <= TTS_CACHE_MAX_ITEM_BYTES) {
+                        captured.push(buf);
+                    } else {
+                        cacheable = false;
+                    }
+                }
+                pass.write(buf);
+            });
+
+            res.data.on('end', () => {
+                if (cacheable && capturedBytes > 0) {
+                    setCachedTtsBuffer(cacheKey, Buffer.concat(captured));
+                }
+                pass.end();
+            });
+
+            res.data.on('error', (err) => {
+                pass.destroy(err);
+            });
+
+            pass.on('close', () => {
+                if (!res.data.destroyed) {
+                    try { res.data.destroy(); } catch {}
+                }
+            });
+
+            return {
+                stream: pass,
+                format: 'mp3',
+                engine: 'fast',
+                speed: clampedSpeed,
+                needsAtempo,
+                cached: false,
+            };
+        }
+
+        const res = await synthesizeGoogleTtsBuffer({ text: cleanText, lang, voice, speed: clampedSpeed });
+        return {
+            buffer: res.buffer,
+            format: 'mp3',
+            engine: res.engine,
+            speed: res.speed,
+            needsAtempo: res.needsAtempo,
+            cached: Boolean(res.cached),
+        };
+    }
+
+    const res = await synthesizeEdgeTtsBuffer({ text: cleanText, voice, lang, speed: clampedSpeed });
+    return {
+        buffer: res.buffer,
+        format: 'mp3',
+        engine: res.engine,
+        speed: res.speed,
+        needsAtempo: res.needsAtempo,
+        cached: Boolean(res.cached),
+    };
 }
 
 /**
@@ -858,6 +1056,8 @@ module.exports = {
     synthesizeGoogleTtsBuffer,
     synthesizeEdgeTtsBuffer,
     synthesizeTtsBuffer,
+    synthesizeTtsPlayback,
+    clearTtsCache,
     synthesizeTtsToFile,
     synthesizeGoogleTtsToFile,
     handleAutoTtsMessage,

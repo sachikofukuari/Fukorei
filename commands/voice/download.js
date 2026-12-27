@@ -1,9 +1,6 @@
 const {
     SlashCommandBuilder,
     AttachmentBuilder,
-    ActionRowBuilder,
-    ButtonBuilder,
-    ButtonStyle,
 } = require('discord.js');
 const {
     extractUrlFromText,
@@ -47,7 +44,6 @@ module.exports = {
     run: async (client, messageOrInteraction, args = []) => {
         const isInteraction = messageOrInteraction.isChatInputCommand?.() || messageOrInteraction.isCommand?.();
         const user = isInteraction ? messageOrInteraction.user : messageOrInteraction.author;
-        const member = messageOrInteraction.member;
         const guild = messageOrInteraction.guild;
         const ephemeral = isInteraction ? isEphemeral(user.id) : false;
 
@@ -77,30 +73,15 @@ module.exports = {
             const compressedTag = result.compressed ? ' • compressed' : '';
             const content = `**${result.title.slice(0, 120)}** (${sizeMb} MB${compressedTag})`;
 
-            const components = [];
-            if (guild && member?.voice?.channel) {
-                components.push(
-                    new ActionRowBuilder().addComponents(
-                        new ButtonBuilder()
-                            .setCustomId('play_vc_attachment')
-                            .setLabel('Play in VC')
-                            .setEmoji('🔊')
-                            .setStyle(ButtonStyle.Primary)
-                    )
-                );
-            }
-
             if (isInteraction) {
                 await messageOrInteraction.editReply({
                     content,
                     files: [attachment],
-                    components,
                 });
             } else {
                 await messageOrInteraction.reply({
                     content,
                     files: [attachment],
-                    components,
                 });
                 await statusMsg?.delete().catch(() => {});
             }

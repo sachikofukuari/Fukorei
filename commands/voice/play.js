@@ -4,7 +4,7 @@ const {
     extractUrlFromText,
     extractUrlFromMessage,
     extractPlayableAttachment,
-    downloadAudioForPlayback,
+    resolveStreamForPlayback,
 } = require('../../utils/ytdlpHelper');
 const { enqueueItem } = require('../../utils/voiceManager');
 const { isEphemeral } = require('../../utils/settingsManager');
@@ -135,60 +135,50 @@ module.exports = {
             return messageOrInteraction.reply(msgText).catch(() => {});
         }
 
-        // Case B: URL playback via yt-dlp
+        // Case B: URL playback via direct streaming (zero disk download)
         let statusMsg = null;
         if (isInteraction) {
             await messageOrInteraction.deferReply({ ephemeral }).catch(() => {});
         } else {
             await messageOrInteraction.channel?.sendTyping?.().catch(() => {});
-            statusMsg = await messageOrInteraction.reply('fetching audio for voice playback...').catch(() => null);
+            statusMsg = await messageOrInteraction.reply('resolving audio stream...').catch(() => null);
         }
 
-        let dl = null;
+        const sendFinal = async (text) => {
+            if (isInteraction) {
+                return messageOrInteraction.editReply({ content: text }).catch(() => {});
+            }
+            if (statusMsg) {
+                return statusMsg.edit({ content: text }).catch(() => {});
+            }
+            return messageOrInteraction.reply(text).catch(() => {});
+        };
+
         try {
-            dl = await downloadAudioForPlayback(chosenUrl);
+            const info = await resolveStreamForPlayback(chosenUrl);
+            const displayTitle = info.isLive ? `[LIVE] ${info.title}` : info.title;
             const res = await enqueueItem(guild, vc, {
-                type: 'media',
-                title: dl.title,
+                type: 'stream',
+                title: displayTitle,
+                streamUrl: info.streamUrl,
+                originalUrl: info.originalUrl,
+                isLive: info.isLive,
+                headers: info.headers,
                 requestedBy: user.tag || user.username,
-                filePath: dl.filePath,
-                cleanup: dl.cleanup,
             });
 
             if (!res.ok) {
-                await dl.cleanup().catch(() => {});
-                const errMsg = res.error || 'failed to enqueue audio.';
-                if (isInteraction) {
-                    return messageOrInteraction.editReply({ content: errMsg }).catch(() => {});
-                }
-                return statusMsg
-                    ? statusMsg.edit({ content: errMsg }).catch(() => {})
-                    : messageOrInteraction.reply(errMsg).catch(() => {});
+                return sendFinal(res.error || 'failed to start stream.');
             }
 
             const msgText = res.nowPlaying
-                ? `now playing **${dl.title}** in **${vc.name}**.`
-                : `queued **${dl.title}** at position **#${res.position}**.`;
+                ? `now streaming **${displayTitle}** in **${vc.name}**.`
+                : `queued stream **${displayTitle}** at position **#${res.position}**.`;
 
-            if (isInteraction) {
-                await messageOrInteraction.editReply({ content: msgText }).catch(() => {});
-            } else if (statusMsg) {
-                await statusMsg.edit({ content: msgText }).catch(() => {});
-            } else {
-                await messageOrInteraction.reply(msgText).catch(() => {});
-            }
+            return sendFinal(msgText);
         } catch (err) {
-            if (dl?.cleanup) {
-                await dl.cleanup().catch(() => {});
-            }
             const errText = `failed to play url: ${err?.message || 'unknown error'}`.slice(0, 1800);
-            if (isInteraction) {
-                await messageOrInteraction.editReply({ content: errText }).catch(() => {});
-            } else if (statusMsg) {
-                await statusMsg.edit({ content: errText }).catch(() => {});
-            } else {
-                await messageOrInteraction.reply(errText).catch(() => {});
-            }
+            return sendFinal(errText);
         }
     },
 };

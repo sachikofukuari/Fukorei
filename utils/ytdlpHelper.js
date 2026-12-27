@@ -825,6 +825,151 @@ async function downloadAudioForPlayback(rawUrl) {
     }
 }
 
+const DIRECT_STREAM_EXTENSIONS = [
+    '.mp3',
+    '.ogg',
+    '.opus',
+    '.aac',
+    '.m4a',
+    '.wav',
+    '.flac',
+    '.webm',
+    '.mp4',
+    '.m3u8',
+    '.pls',
+];
+
+const ALLOWED_HTTP_HEADERS = new Set([
+    'user-agent',
+    'referer',
+    'origin',
+    'cookie',
+    'accept',
+    'accept-language',
+]);
+
+function isDirectStreamUrl(rawUrl) {
+    try {
+        const parsed = new URL(rawUrl);
+        const pathname = (parsed.pathname || '').toLowerCase();
+        return DIRECT_STREAM_EXTENSIONS.some(ext => pathname.endsWith(ext));
+    } catch {
+        return false;
+    }
+}
+
+function sanitizeHttpHeaders(headersObj) {
+    if (!headersObj || typeof headersObj !== 'object' || Array.isArray(headersObj)) {
+        return '';
+    }
+    const lines = [];
+    for (const [rawKey, rawVal] of Object.entries(headersObj)) {
+        if (rawVal === undefined || rawVal === null) continue;
+        const cleanKey = String(rawKey).replace(/[\r\n]+/g, '').trim();
+        if (!cleanKey || !ALLOWED_HTTP_HEADERS.has(cleanKey.toLowerCase())) continue;
+        const cleanVal = String(rawVal).replace(/[\r\n]+/g, '').trim();
+        if (!cleanVal) continue;
+        lines.push(`${cleanKey}: ${cleanVal}`);
+    }
+    return lines.length ? `${lines.join('\r\n')}\r\n` : '';
+}
+
+/**
+ * Resolve a direct audio/livestream URL for zero-disk voice playback.
+ */
+async function resolveStreamForPlayback(rawUrl) {
+    const validation = await validateMediaUrl(rawUrl);
+    if (!validation.ok) {
+        throw new Error(validation.error);
+    }
+
+    if (isDirectStreamUrl(validation.url)) {
+        const parsed = new URL(validation.url);
+        const pathname = parsed.pathname || '';
+        const rawBase = path.basename(pathname);
+        let title = 'direct stream';
+        if (rawBase) {
+            try {
+                const decoded = decodeURIComponent(rawBase).trim();
+                if (decoded) title = decoded;
+            } catch {
+                if (rawBase.trim()) title = rawBase.trim();
+            }
+        }
+        return {
+            title,
+            streamUrl: validation.url,
+            originalUrl: null,
+            duration: 0,
+            isLive: /\.(m3u8|pls)$/i.test(pathname),
+            headers: {},
+            direct: true,
+        };
+    }
+
+    const ytdlp = await ensureYtdlpCommand();
+    const args = [
+        ...ytdlp.prefixArgs,
+        ...getCookieArgs(),
+        ...getYtdlpRuntimeArgs(),
+        '--skip-download',
+        '--playlist-items',
+        '1',
+        '--no-playlist',
+        '--no-warnings',
+        '-f',
+        'bestaudio/best',
+        '--print',
+        '%(title)j',
+        '--print',
+        '%(url)j',
+        '--print',
+        '%(duration)j',
+        '--print',
+        '%(is_live)j',
+        '--print',
+        '%(http_headers)j',
+        '--',
+        validation.url,
+    ];
+
+    const { stdout } = await runProcess(ytdlp.command, args, { timeout: 25000, captureStdout: true });
+    const lines = stdout.replace(/\r?\n$/, '').split(/\r?\n/);
+    if (lines.length < 2 || !lines[1]?.trim()) {
+        throw new Error('failed to resolve direct audio stream from yt-dlp.');
+    }
+
+    const titleRaw = parsePrintedJson(lines[0]);
+    const streamUrlRaw = parsePrintedJson(lines[1]);
+    const durationRaw = parsePrintedJson(lines[2]);
+    const isLiveRaw = parsePrintedJson(lines[3]);
+    const headersRaw = parsePrintedJson(lines[4]);
+
+    if (typeof streamUrlRaw !== 'string' || !streamUrlRaw.trim()) {
+        throw new Error('yt-dlp did not return a playable stream url.');
+    }
+
+    const validStream = await validateMediaUrl(streamUrlRaw.trim());
+    if (!validStream.ok) {
+        throw new Error(validStream.error || 'resolved stream url failed validation.');
+    }
+
+    const durationNum = Number(durationRaw);
+    const headers = headersRaw && typeof headersRaw === 'object' && !Array.isArray(headersRaw)
+        ? headersRaw
+        : {};
+
+    return {
+        title: typeof titleRaw === 'string' && titleRaw.trim() ? titleRaw.trim() : 'audio stream',
+        streamUrl: validStream.url,
+        originalUrl: validation.url,
+        duration: Number.isFinite(durationNum) && durationNum > 0 ? durationNum : 0,
+        isLive: isLiveRaw === true || String(isLiveRaw).toLowerCase() === 'true',
+        headers,
+        direct: false,
+    };
+}
+
 function parseTimestampToSeconds(raw) {
     if (typeof raw === 'number') {
         if (!Number.isFinite(raw) || raw < 0) return null;
@@ -1200,6 +1345,7 @@ module.exports = {
     getYtdlpPath,
     getFfmpegPath,
     getFfprobePath,
+    getYtdlpRuntimeArgs,
     getCookieArgs,
     getCookiesStatus,
     formatYtdlpError,
@@ -1215,6 +1361,8 @@ module.exports = {
     downloadVideoForDiscord,
     downloadAudioForDiscord,
     downloadAudioForPlayback,
+    sanitizeHttpHeaders,
+    resolveStreamForPlayback,
     sanitizeFilename,
     parseTimestampToSeconds,
     formatSecondsToTimestamp,
