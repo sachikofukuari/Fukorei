@@ -4,7 +4,7 @@ const path = require('path');
 const net = require('net');
 const dns = require('dns');
 const crypto = require('crypto');
-const { execFile } = require('child_process');
+const { spawn } = require('child_process');
 const axios = require('axios');
 const {
     getAppTempRoot,
@@ -48,7 +48,7 @@ function getFfprobePath() {
 }
 
 function getYtdlpRuntimeArgs() {
-    const args = ['--no-cache-dir', '--js-runtimes', `node:${process.execPath}`];
+    const args = ['--no-cache-dir', '--no-progress', '--js-runtimes', `node:${process.execPath}`];
     try {
         const ffmpegDir = getFfmpegLocationForYtdlp();
         if (ffmpegDir) {
@@ -159,39 +159,98 @@ function formatYtdlpError(err) {
     return trimmed.slice(-400);
 }
 
-function runProcess(binary, args, { timeout = 30000, maxBuffer = 8 * 1024 * 1024 } = {}) {
+function runProcess(binary, args, { timeout = 30000, captureStdout = false, maxStdoutBytes = 4 * 1024 * 1024 } = {}) {
     return new Promise((resolve, reject) => {
-        execFile(
-            binary,
-            args,
-            {
-                shell: false,
-                timeout,
-                maxBuffer,
-                windowsHide: true,
-                env: getChildProcessEnv(),
-            },
-            (err, stdout, stderr) => {
-                if (err) {
-                    if (err.code === 'ENOENT') {
-                        const wrapped = new Error(
-                            `spawn ${binary} ENOENT [resolver-v2 | ${process.platform}/${process.arch}]`
-                        );
-                        wrapped.code = 'ENOENT';
-                        return reject(wrapped);
-                    }
-                    const stderrText = (stderr || '').toString().trim();
-                    const detail = formatYtdlpError(stderrText || err.message || 'process failed');
-                    const wrapped = new Error(detail);
-                    wrapped.code = err.code;
-                    return reject(wrapped);
+        const child = spawn(binary, args, {
+            shell: false,
+            windowsHide: true,
+            env: getChildProcessEnv(),
+            stdio: ['ignore', captureStdout ? 'pipe' : 'ignore', 'pipe'],
+        });
+
+        let settled = false;
+        let stdoutChunks = [];
+        let stdoutBytes = 0;
+        let stderrTail = '';
+
+        const finishReject = (err) => {
+            if (settled) return;
+            settled = true;
+            if (timer) clearTimeout(timer);
+            reject(err);
+        };
+
+        const finishResolve = (result) => {
+            if (settled) return;
+            settled = true;
+            if (timer) clearTimeout(timer);
+            resolve(result);
+        };
+
+        const killChild = () => {
+            try {
+                if (!child.killed) child.kill('SIGKILL');
+            } catch {}
+        };
+
+        const timer = timeout > 0
+            ? setTimeout(() => {
+                killChild();
+                const wrapped = new Error(`process timed out after ${Math.round(timeout / 1000)}s`);
+                wrapped.code = 'ETIMEDOUT';
+                finishReject(wrapped);
+            }, timeout)
+            : null;
+
+        if (captureStdout && child.stdout) {
+            child.stdout.on('data', (chunk) => {
+                if (settled) return;
+                stdoutBytes += chunk.length;
+                if (stdoutBytes > maxStdoutBytes) {
+                    killChild();
+                    finishReject(new Error(`stdout exceeded limit (${Math.round(maxStdoutBytes / (1024 * 1024))}MB)`));
+                    return;
                 }
-                resolve({
-                    stdout: (stdout || '').toString(),
-                    stderr: (stderr || '').toString(),
-                });
+                stdoutChunks.push(chunk);
+            });
+            child.stdout.on('error', () => {});
+        }
+
+        if (child.stderr) {
+            child.stderr.on('data', (chunk) => {
+                stderrTail += chunk.toString('utf8');
+                if (stderrTail.length > 16384) {
+                    stderrTail = stderrTail.slice(-16384);
+                }
+            });
+            child.stderr.on('error', () => {});
+        }
+
+        child.on('error', (err) => {
+            if (err && err.code === 'ENOENT') {
+                const wrapped = new Error(
+                    `spawn ${binary} ENOENT [resolver-v2 | ${process.platform}/${process.arch}]`
+                );
+                wrapped.code = 'ENOENT';
+                return finishReject(wrapped);
             }
-        );
+            const wrapped = new Error(formatYtdlpError(stderrTail || err?.message || 'process failed'));
+            wrapped.code = err?.code;
+            finishReject(wrapped);
+        });
+
+        child.on('close', (code, signal) => {
+            if (settled) return;
+            if (code !== 0) {
+                const fallback = signal ? `process killed by ${signal}` : `process exited with code ${code}`;
+                const detail = formatYtdlpError(stderrTail.trim() || fallback);
+                const wrapped = new Error(detail);
+                wrapped.code = code ?? signal;
+                return finishReject(wrapped);
+            }
+            const stdout = captureStdout ? Buffer.concat(stdoutChunks).toString('utf8') : '';
+            finishResolve({ stdout, stderr: stderrTail });
+        });
     });
 }
 
@@ -361,32 +420,60 @@ function sanitizeFilename(title, ext = '.mp4') {
     return `${base || 'media'}${cleanExt}`;
 }
 
+function parsePrintedJson(line) {
+    if (line === undefined || line === null) return null;
+    const trimmed = String(line).trim();
+    if (!trimmed || trimmed === 'NA' || trimmed === 'null') return null;
+    try {
+        return JSON.parse(trimmed);
+    } catch {
+        return trimmed;
+    }
+}
+
 async function probeMediaInfo(url) {
     const ytdlp = await ensureYtdlpCommand();
     const args = [
         ...ytdlp.prefixArgs,
         ...getCookieArgs(),
         ...getYtdlpRuntimeArgs(),
-        '--dump-single-json',
+        '--skip-download',
+        '--playlist-items',
+        '1',
         '--no-playlist',
         '--no-warnings',
+        '--print',
+        '%(title)j',
+        '--print',
+        '%(duration)j',
+        '--print',
+        '%(webpage_url)j',
+        '--print',
+        '%(extractor)j',
+        '--print',
+        '%(is_live)j',
         '--',
         url,
     ];
-    const { stdout } = await runProcess(ytdlp.command, args, { timeout: 25000 });
-    let data;
-    try {
-        data = JSON.parse(stdout);
-    } catch {
+    const { stdout } = await runProcess(ytdlp.command, args, { timeout: 25000, captureStdout: true });
+    const lines = stdout.replace(/\r?\n$/, '').split(/\r?\n/);
+    if (lines.length === 0 || (lines.length === 1 && !lines[0].trim())) {
         throw new Error('failed to parse media metadata from yt-dlp.');
     }
 
+    const title = parsePrintedJson(lines[0]);
+    const durationRaw = parsePrintedJson(lines[1]);
+    const webpageUrl = parsePrintedJson(lines[2]);
+    const extractor = parsePrintedJson(lines[3]);
+    const isLiveRaw = parsePrintedJson(lines[4]);
+
+    const durationNum = Number(durationRaw);
     return {
-        title: data.title || 'media',
-        duration: Number.isFinite(Number(data.duration)) ? Number(data.duration) : 0,
-        webpageUrl: data.webpage_url || url,
-        extractor: data.extractor || 'unknown',
-        isLive: Boolean(data.is_live),
+        title: typeof title === 'string' && title.trim() ? title.trim() : 'media',
+        duration: Number.isFinite(durationNum) && durationNum > 0 ? durationNum : 0,
+        webpageUrl: typeof webpageUrl === 'string' && webpageUrl.trim() ? webpageUrl.trim() : url,
+        extractor: typeof extractor === 'string' && extractor.trim() ? extractor.trim() : 'unknown',
+        isLive: isLiveRaw === true || String(isLiveRaw).toLowerCase() === 'true',
     };
 }
 
@@ -400,7 +487,7 @@ async function probeMediaFile(filePath) {
         '-show_streams',
         filePath,
     ];
-    const { stdout } = await runProcess(getFfprobePath(), args, { timeout: 20000 });
+    const { stdout } = await runProcess(getFfprobePath(), args, { timeout: 20000, captureStdout: true });
     const data = JSON.parse(stdout || '{}');
     const streams = Array.isArray(data.streams) ? data.streams : [];
     const videoStream = streams.find(s => s.codec_type === 'video');
