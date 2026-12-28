@@ -68,10 +68,13 @@ async function setGuildVolume(guildId, level) {
     guildVoiceSettings.set(guildId, { volume: clamped, normalize: current.normalize });
 
     const state = guildStates.get(guildId);
-    const appliedLive = Boolean(state?.currentResource?.volume);
-    if (appliedLive) {
+    const hasMixer = Boolean(state?.mixer && !state.mixer.destroyed);
+    if (hasMixer) {
+        state.mixer.setMasterVolumeLogarithmic(clamped / 100);
+    } else if (state?.currentResource?.volume) {
         state.currentResource.volume.setVolumeLogarithmic(clamped / 100);
     }
+    const appliedLive = hasMixer || Boolean(state?.currentResource?.volume);
 
     if (mongoose.connection.readyState === 1) {
         await GuildVoiceConfig.findOneAndUpdate(
@@ -153,15 +156,13 @@ function ensureMixerPlaying(state) {
         return state.mixer;
     }
 
-    const mixer = new PcmMixer();
-    const resource = createAudioResource(mixer, {
-        inputType: StreamType.Raw,
-        inlineVolume: true,
-    });
+    const mixer = new PcmMixer({ outputMode: 'opus' });
     const { volume } = getGuildVoiceSettings(state.guildId);
-    if (resource.volume) {
-        resource.volume.setVolumeLogarithmic(volume / 100);
-    }
+    mixer.setMasterVolumeLogarithmic(volume / 100);
+    const resource = createAudioResource(mixer, {
+        inputType: StreamType.Opus,
+        inlineVolume: false,
+    });
 
     state.mixer = mixer;
     state.currentResource = resource;
@@ -540,10 +541,12 @@ function runTrackPlayback(state, channel, ffmpeg, control = null) {
                 return;
             }
             if (ffmpegClosed && !mixerDone && !safetyTimer) {
+                const remainingMs = Math.ceil(((input?.bufferedBytes || 0) / 192000) * 1000);
+                const drainTimeoutMs = Math.max(3000, remainingMs + 1500);
                 safetyTimer = setTimeout(() => {
                     if (input) input.abort();
                     settle();
-                }, 1500);
+                }, drainTimeoutMs);
             }
         };
 

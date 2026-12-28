@@ -372,7 +372,7 @@ module.exports = {
                 if (channels.length === 0) {
                     return reply('no auto-TTS channels configured in this server. use `f tts channel add #channel` to add one.');
                 }
-                return reply(`auto-TTS channels in this server: ${channels.map(id => `<#${id}>`).join(', ')}\n*(tip: start a message with \`//\` to skip auto-TTS)*`);
+                return reply(`auto-TTS channels in this server: ${channels.map(id => `<#${id}>`).join(', ')}\n*(tip: start a message with \`.\` or \`//\` to skip auto-TTS)*`);
             }
 
             if (!hasChannelManagePerm(member, user.id)) {
@@ -390,7 +390,7 @@ module.exports = {
 
             if (action === 'add') {
                 await addAutoTtsChannel(guild.id, targetChannelId);
-                return reply(`enabled auto-TTS in <#${targetChannelId}>. messages sent there while you are in VC will be spoken automatically (prefix with \`//\` to ignore).`);
+                return reply(`enabled auto-TTS in <#${targetChannelId}>. messages sent there while you are in VC will be spoken automatically (prefix with \`.\` or \`//\` to ignore).`);
             }
 
             if (action === 'remove') {

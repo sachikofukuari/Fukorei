@@ -990,13 +990,77 @@ async function synthesizeTtsToFile({ text, voice, lang = 'vi', speed = 1.0, engi
 }
 
 /**
+ * Returns true if a message in an auto-TTS channel should be skipped
+ * (`.` / `/` prefixes, bot commands, other-bot prefixes, no-prefix wake/triggers).
+ */
+function shouldSkipAutoTts(client, message) {
+    const trimmed = String(message?.content || '').trim();
+    if (!trimmed) return true;
+    if (trimmed.startsWith('.') || trimmed.startsWith('/')) return true;
+    if (/^(?:f|fuko)\s+[\s\S]+/i.test(trimmed)) return true;
+    if (/^[!?;][a-zA-Z0-9]/u.test(trimmed)) return true;
+    if (/^[$+\-~>][a-zA-Z]/u.test(trimmed)) return true;
+    if (/^[a-zA-Z]{1,3}[!?;.$][a-zA-Z0-9]/u.test(trimmed)) return true;
+
+    const lower = trimmed.toLowerCase();
+    const clean = lower.replace(/^[\s.,!?:;~]+|[\s.,!?:;~]+$/g, '');
+
+    try {
+        const { parseBotWakeMessage } = require('../commands/special/cmdswithoutprfx');
+        if (typeof parseBotWakeMessage === 'function' && parseBotWakeMessage(trimmed, client?.user?.id)) {
+            return true;
+        }
+    } catch {}
+
+    if (
+        lower.startsWith('khóa miệng thằng này cho mẹ') ||
+        lower.startsWith('khóa kênh này hộ mẹ') ||
+        lower.startsWith('mở kênh này hộ mẹ') ||
+        lower.startsWith('how much is')
+    ) {
+        return true;
+    }
+
+    try {
+        const { getTriggerByName, findMatchingTrigger } = require('./triggerManager');
+        const conGaiTrig = getTriggerByName('con_gai');
+        if (conGaiTrig && conGaiTrig.enabled && (conGaiTrig.phrases.includes(lower) || conGaiTrig.phrases.includes(clean))) {
+            return true;
+        }
+        const lgTrig = getTriggerByName('luong_giac');
+        if (lgTrig && lgTrig.enabled && (lgTrig.phrases.includes(lower) || lgTrig.phrases.includes(clean))) {
+            return true;
+        }
+        if (findMatchingTrigger(lower, clean)) {
+            return true;
+        }
+    } catch {}
+
+    return false;
+}
+
+/**
  * Auto-TTS handler for messages sent in configured auto-TTS channels.
  */
 async function handleAutoTtsMessage(client, message) {
     if (!message?.guild || message.author?.bot) return;
     if (!isAutoTtsChannel(message.guild.id, message.channel.id)) return;
     if (isCommandDisabled('tts')) return;
-    if (message.content?.trim().startsWith('//')) return;
+    if (shouldSkipAutoTts(client, message)) return;
+
+    if (message.reference?.messageId && client?.user?.id) {
+        try {
+            const { shouldContinueAiReply } = require('../commands/special/cmdswithoutprfx');
+            const { getThreadByMessageId } = require('./aiMemoryManager');
+            if (
+                typeof shouldContinueAiReply === 'function' &&
+                shouldContinueAiReply(message, client.user.id, message.attachments?.size > 0)
+            ) {
+                const thread = await getThreadByMessageId(message.reference.messageId);
+                if (thread) return;
+            }
+        } catch {}
+    }
 
     const member = message.member || await message.guild.members.fetch(message.author.id).catch(() => null);
     const vc = member?.voice?.channel;
@@ -1060,5 +1124,6 @@ module.exports = {
     clearTtsCache,
     synthesizeTtsToFile,
     synthesizeGoogleTtsToFile,
+    shouldSkipAutoTts,
     handleAutoTtsMessage,
 };

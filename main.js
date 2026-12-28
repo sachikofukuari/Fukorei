@@ -87,6 +87,7 @@ client.on(Events.ClientReady, async () => {
     client.user.setActivity('your mom', { type: ActivityType.Custom });
     // Register voice state cleanup/auto-leave listener
     initVoiceEvents(client);
+    console.log('🎚️ Audio mixer ready: dual-channel Opus PCM mixer (40ms buffer, music 100% + TTS 100%).');
     // Warm up yt-dlp / ffmpeg / ffprobe binaries asynchronously (auto-downloads yt-dlp if missing)
     warmupBinaries().catch(() => {});
 
@@ -170,8 +171,9 @@ client.on(Events.MessageCreate, async (message) => {
     // Check blacklist before anything else
     const isUserBlacklisted = isBlacklisted(message.author.id);
 
+    const trimmedStart = message.content.trimStart();
     const prefixes = ["f ", "fuko "];
-    const prefix = prefixes.find(p => message.content.toLowerCase().startsWith(p));
+    const prefix = prefixes.find(p => trimmedStart.toLowerCase().startsWith(p));
     if (!prefix) {
         if (isUserBlacklisted) return; // Silently ignore triggers for blacklisted users
         await handleAutoTtsMessage(client, message).catch(err => console.error('Auto-TTS error:', err));
@@ -191,7 +193,7 @@ client.on(Events.MessageCreate, async (message) => {
         return message.reply("you are blacklisted from using this bot.").catch(() => {});
     }
 
-    const args = message.content.slice(prefix.length).trim().split(/ +/g);
+    const args = trimmedStart.slice(prefix.length).trim().split(/ +/g);
     const commandName = args.shift().toLowerCase();
     const command = client.commands.get(commandName) || client.commands.get(client.aliases.get(commandName));
 
