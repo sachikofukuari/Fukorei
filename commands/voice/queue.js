@@ -2,14 +2,28 @@ const { SlashCommandBuilder, EmbedBuilder } = require('discord.js');
 const { getQueueState } = require('../../utils/voiceManager');
 const { isEphemeral } = require('../../utils/settingsManager');
 
+function formatQueuePreview(items, maxItems) {
+    const lines = [];
+    for (let idx = 0; idx < Math.min(items.length, maxItems); idx++) {
+        const item = items[idx];
+        const line = `${idx + 1}. **${item.title || item.type}** — ${item.requestedBy || 'unknown'}`;
+        if ((lines.join('\n').length + line.length + 1) > 950) break;
+        lines.push(line);
+    }
+    if (items.length > lines.length) {
+        lines.push(`*...and ${items.length - lines.length} more*`);
+    }
+    return lines.join('\n');
+}
+
 module.exports = {
     name: 'queue',
     aliases: ['q'],
     category: 'Voice',
-    description: 'show the current voice playback queue',
+    description: 'show the current voice playback queues (music + TTS)',
     data: new SlashCommandBuilder()
         .setName('queue')
-        .setDescription('show the current voice playback queue'),
+        .setDescription('show the current voice playback queues (music + TTS)'),
 
     run: async (client, messageOrInteraction) => {
         const isInteraction = messageOrInteraction.isChatInputCommand?.() || messageOrInteraction.isCommand?.();
@@ -25,7 +39,13 @@ module.exports = {
         }
 
         const state = getQueueState(guild.id);
-        if (!state.connected && !state.current && state.queue.length === 0) {
+        if (
+            !state.connected &&
+            !state.currentMusic &&
+            !state.currentTts &&
+            state.musicQueue.length === 0 &&
+            state.ttsQueue.length === 0
+        ) {
             const msg = 'the voice queue is currently empty.';
             return isInteraction
                 ? messageOrInteraction.reply({ content: msg, ephemeral }).catch(() => {})
@@ -37,31 +57,32 @@ module.exports = {
             .setTitle('Voice Queue');
 
         const channelInfo = state.channelId ? `<#${state.channelId}>` : 'not connected';
-        const nowPlayingText = state.current
-            ? `**${state.current.title || state.current.type}** (by ${state.current.requestedBy || 'unknown'})`
-            : 'nothing currently playing';
+        const musicNow = state.currentMusic
+            ? `**${state.currentMusic.title || state.currentMusic.type}** (by ${state.currentMusic.requestedBy || 'unknown'})`
+            : 'nothing playing';
+        const ttsNow = state.currentTts
+            ? `**${state.currentTts.title || 'TTS'}** (by ${state.currentTts.requestedBy || 'unknown'})`
+            : 'nothing speaking';
 
         embed.addFields(
             { name: 'Channel', value: channelInfo, inline: true },
-            { name: 'Now Playing', value: nowPlayingText, inline: false }
+            { name: 'Music — Now Playing', value: musicNow, inline: false }
         );
 
-        if (state.queue.length > 0) {
-            const preview = state.queue.slice(0, 10).map((item, idx) =>
-                `${idx + 1}. **${item.title || item.type}** — ${item.requestedBy || 'unknown'}`
-            );
-            if (state.queue.length > 10) {
-                preview.push(`*...and ${state.queue.length - 10} more*`);
-            }
+        if (state.musicQueue.length > 0) {
             embed.addFields({
-                name: `Up Next (${state.queue.length})`,
-                value: preview.join('\n'),
+                name: `Music Queue (${state.musicQueue.length})`,
+                value: formatQueuePreview(state.musicQueue, 8),
                 inline: false,
             });
-        } else {
+        }
+
+        embed.addFields({ name: 'TTS — Now Speaking', value: ttsNow, inline: false });
+
+        if (state.ttsQueue.length > 0) {
             embed.addFields({
-                name: 'Up Next',
-                value: 'queue is empty',
+                name: `TTS Queue (${state.ttsQueue.length})`,
+                value: formatQueuePreview(state.ttsQueue, 5),
                 inline: false,
             });
         }

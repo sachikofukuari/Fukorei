@@ -15,6 +15,7 @@ const {
 const { synthesizeTtsBuffer, synthesizeTtsPlayback } = require('./ttsManager');
 const { getFfmpegPath, getChildProcessEnv, ensureYtdlpCommand } = require('./binaryResolver');
 const { isOwner } = require('./adminManager');
+const { PcmMixer } = require('./pcmMixer');
 const GuildVoiceConfig = require('../schema/guildvoiceschema');
 
 const IDLE_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
@@ -135,11 +136,66 @@ async function safeCleanup(fn) {
     } catch {}
 }
 
+function isStateBusy(state) {
+    if (!state) return false;
+    return Boolean(
+        state.musicProcessing ||
+        state.currentMusic ||
+        state.musicQueue.length > 0 ||
+        state.ttsProcessing ||
+        state.currentTts ||
+        state.ttsQueue.length > 0
+    );
+}
+
+function ensureMixerPlaying(state) {
+    if (state.mixer && !state.mixer.isFinishing && !state.mixer.destroyed) {
+        return state.mixer;
+    }
+
+    const mixer = new PcmMixer();
+    const resource = createAudioResource(mixer, {
+        inputType: StreamType.Raw,
+        inlineVolume: true,
+    });
+    const { volume } = getGuildVoiceSettings(state.guildId);
+    if (resource.volume) {
+        resource.volume.setVolumeLogarithmic(volume / 100);
+    }
+
+    state.mixer = mixer;
+    state.currentResource = resource;
+    state.player.play(resource);
+    return mixer;
+}
+
+function maybeFinishMixer(guildId, state, { forceStop = false } = {}) {
+    if (!state || isStateBusy(state)) return;
+
+    if (state.mixer) {
+        const activeMixer = state.mixer;
+        state.mixer = null;
+        state.currentResource = null;
+        if (forceStop) {
+            activeMixer.destroy();
+            try {
+                state.player.stop(true);
+            } catch {}
+        } else {
+            activeMixer.finish();
+        }
+    }
+
+    if (!state.destroyed && guildStates.has(guildId)) {
+        scheduleIdleLeave(guildId, state);
+    }
+}
+
 function scheduleIdleLeave(guildId, state) {
     if (state.idleTimer) clearTimeout(state.idleTimer);
     state.idleTimer = setTimeout(() => {
         const latest = guildStates.get(guildId);
-        if (latest && !latest.processing && !latest.current && latest.queue.length === 0) {
+        if (latest && !isStateBusy(latest)) {
             leave(guildId);
         }
     }, IDLE_TIMEOUT_MS);
@@ -159,20 +215,63 @@ function createGuildState(guildId) {
         connectingPromise: null,
         connectingChannelId: null,
         player,
-        queue: [],
-        current: null,
+        mixer: null,
         currentResource: null,
-        currentFfmpeg: null,
-        currentHelperProc: null,
-        currentSkipped: false,
-        processing: false,
+        // Music / media / stream channel
+        musicQueue: [],
+        currentMusic: null,
+        musicControl: null,
+        musicFfmpeg: null,
+        musicHelperProc: null,
+        musicProcessing: false,
+        // TTS channel (plays concurrently with music at 100% + 100%, no ducking)
+        ttsQueue: [],
+        currentTts: null,
+        ttsControl: null,
+        ttsFfmpeg: null,
+        ttsProcessing: false,
         idleTimer: null,
         emptyTimer: null,
         destroyed: false,
     };
 
+    player.on('error', (err) => {
+        console.error(`AudioPlayer error in guild ${guildId}:`, err?.message || err);
+        if (state.mixer) {
+            const deadMixer = state.mixer;
+            state.mixer = null;
+            state.currentResource = null;
+            deadMixer.destroy(err);
+        }
+    });
+
+    player.on('stateChange', (oldS, newS) => {
+        if (
+            newS.status === AudioPlayerStatus.Idle &&
+            state.mixer &&
+            !state.mixer.isFinishing &&
+            oldS.resource &&
+            oldS.resource === state.currentResource
+        ) {
+            const deadMixer = state.mixer;
+            state.mixer = null;
+            state.currentResource = null;
+            deadMixer.destroy();
+        }
+    });
+
     guildStates.set(guildId, state);
     return state;
+}
+
+function abortControl(control) {
+    if (!control) return;
+    control.skipped = true;
+    if (typeof control.abort === 'function') {
+        try {
+            control.abort();
+        } catch {}
+    }
 }
 
 function cleanupState(guildId) {
@@ -180,16 +279,32 @@ function cleanupState(guildId) {
     if (!state) return;
 
     state.destroyed = true;
-    state.currentSkipped = true;
     clearTimers(state);
 
-    killFfmpeg(state.currentFfmpeg);
-    state.currentFfmpeg = null;
-    killFfmpeg(state.currentHelperProc);
-    state.currentHelperProc = null;
+    abortControl(state.musicControl);
+    abortControl(state.ttsControl);
+    state.musicControl = null;
+    state.ttsControl = null;
 
-    const queuedItems = state.queue.splice(0, state.queue.length);
-    for (const item of queuedItems) {
+    killFfmpeg(state.musicFfmpeg);
+    state.musicFfmpeg = null;
+    killFfmpeg(state.musicHelperProc);
+    state.musicHelperProc = null;
+    killFfmpeg(state.ttsFfmpeg);
+    state.ttsFfmpeg = null;
+
+    if (state.mixer) {
+        const activeMixer = state.mixer;
+        state.mixer = null;
+        activeMixer.destroy();
+    }
+
+    const queuedMusic = state.musicQueue.splice(0, state.musicQueue.length);
+    for (const item of queuedMusic) {
+        safeCleanup(item.cleanup);
+    }
+    const queuedTts = state.ttsQueue.splice(0, state.ttsQueue.length);
+    for (const item of queuedTts) {
         safeCleanup(item.cleanup);
     }
 
@@ -207,7 +322,8 @@ function cleanupState(guildId) {
     }
 
     state.channelId = null;
-    state.current = null;
+    state.currentMusic = null;
+    state.currentTts = null;
     state.currentResource = null;
     guildStates.delete(guildId);
 }
@@ -318,89 +434,169 @@ async function connectToChannel(guild, voiceChannel, state) {
     state.channelId = voiceChannel.id;
 }
 
-function runFfmpegPlayback(state, ffmpeg) {
+function runTrackPlayback(state, channel, ffmpeg, control = null) {
+    const ctrl = control || { skipped: false, abort: null };
+    const isMusic = channel === 'music';
+
     return new Promise((resolve) => {
-        state.currentFfmpeg = ffmpeg;
+        if (isMusic) {
+            state.musicFfmpeg = ffmpeg;
+        } else {
+            state.ttsFfmpeg = ffmpeg;
+        }
+
         let stderrBuf = '';
-        let settled = false;
-        let enteredPlaying = false;
-        let bufferingTimer = null;
-        let idleWaitTimer = null;
         let bytesEmitted = 0;
+        let firstByteReceived = false;
         let ffmpegClosed = false;
         let ffmpegExitCode = null;
-        let idlePending = false;
+        let spawnError = null;
+        let timedOut = false;
+        let mixerDone = false;
+        let mixerResult = null;
+        let settled = false;
+        let bufferingTimer = null;
+        let safetyTimer = null;
+        let input = null;
 
-        const finish = (outcome) => {
-            if (settled) return;
-            settled = true;
+        const clearPlaybackTimers = () => {
             if (bufferingTimer) {
                 clearTimeout(bufferingTimer);
                 bufferingTimer = null;
             }
-            if (idleWaitTimer) {
-                clearTimeout(idleWaitTimer);
-                idleWaitTimer = null;
+            if (safetyTimer) {
+                clearTimeout(safetyTimer);
+                safetyTimer = null;
             }
-            state.player.off(AudioPlayerStatus.Playing, onPlaying);
-            state.player.off(AudioPlayerStatus.Idle, onIdle);
-            state.player.off('error', onPlayerError);
-            killFfmpeg(ffmpeg);
-            if (state.currentFfmpeg === ffmpeg) {
-                state.currentFfmpeg = null;
-            }
-            if (state.currentHelperProc) {
-                killFfmpeg(state.currentHelperProc);
-                state.currentHelperProc = null;
-            }
-            state.currentResource = null;
-            resolve(outcome);
         };
 
-        const resolveAfterIdle = () => {
+        const cleanupResources = () => {
+            clearPlaybackTimers();
+            killFfmpeg(ffmpeg);
+            if (isMusic && state.musicFfmpeg === ffmpeg) {
+                state.musicFfmpeg = null;
+            } else if (!isMusic && state.ttsFfmpeg === ffmpeg) {
+                state.ttsFfmpeg = null;
+            }
+            if (isMusic && state.musicHelperProc) {
+                killFfmpeg(state.musicHelperProc);
+                state.musicHelperProc = null;
+            }
+            ctrl.abort = null;
+        };
+
+        const settle = () => {
             if (settled) return;
-            if (state.currentSkipped) {
-                return finish({ ok: false, skipped: true });
+            settled = true;
+            cleanupResources();
+
+            if (ctrl.skipped || state.destroyed) {
+                resolve({ ok: false, skipped: true });
+                return;
+            }
+            if (timedOut) {
+                resolve({
+                    ok: false,
+                    skipped: false,
+                    error: new Error('audio stream timed out while buffering'),
+                });
+                return;
+            }
+            if (spawnError) {
+                resolve({ ok: false, skipped: false, error: spawnError });
+                return;
             }
             if (ffmpegExitCode && ffmpegExitCode !== 0) {
-                return finish({
+                resolve({
                     ok: false,
                     skipped: false,
                     error: new Error(stderrBuf.trim().slice(0, 250) || `ffmpeg exited with code ${ffmpegExitCode}`),
                 });
+                return;
             }
             if (bytesEmitted === 0) {
-                return finish({
+                resolve({
                     ok: false,
                     skipped: false,
                     error: new Error(stderrBuf.trim().slice(0, 250) || 'ffmpeg produced no audio data'),
                 });
+                return;
             }
-            return finish({ ok: true, skipped: false });
+            if (mixerResult?.aborted) {
+                resolve({
+                    ok: false,
+                    skipped: false,
+                    error: new Error('audio playback was interrupted by the mixer'),
+                });
+                return;
+            }
+            resolve({ ok: true, skipped: false });
         };
 
-        const onPlaying = () => {
-            enteredPlaying = true;
-            if (bufferingTimer) {
-                clearTimeout(bufferingTimer);
-                bufferingTimer = null;
+        const trySettle = () => {
+            if (settled) return;
+            if (ffmpegClosed && mixerDone) {
+                settle();
+                return;
+            }
+            if (ffmpegClosed && !mixerDone && !safetyTimer) {
+                safetyTimer = setTimeout(() => {
+                    if (input) input.abort();
+                    settle();
+                }, 1500);
             }
         };
 
-        const onIdle = () => {
-            if (state.currentSkipped || ffmpegClosed) {
-                return resolveAfterIdle();
+        const forceAbort = () => {
+            ctrl.skipped = true;
+            if (input) {
+                input.abort();
             }
-            idlePending = true;
-            idleWaitTimer = setTimeout(() => {
-                resolveAfterIdle();
-            }, 350);
+            killFfmpeg(ffmpeg);
+            if (isMusic && state.musicHelperProc) {
+                killFfmpeg(state.musicHelperProc);
+                state.musicHelperProc = null;
+            }
+            if (!safetyTimer) {
+                safetyTimer = setTimeout(() => {
+                    settle();
+                }, 1500);
+            }
         };
 
-        const onPlayerError = (err) => {
-            console.error(`AudioPlayer error in guild ${state.guildId}:`, err?.message || err);
-            finish({ ok: false, skipped: state.currentSkipped, error: err });
-        };
+        ctrl.abort = forceAbort;
+
+        try {
+            const mixer = ensureMixerPlaying(state);
+            // Both music and TTS play at 100% gain (1.0) — NO auto-ducking.
+            input = mixer.addInput(channel, ffmpeg.stdout, { gain: 1.0 });
+        } catch (err) {
+            spawnError = err;
+            ffmpegClosed = true;
+            mixerDone = true;
+            settle();
+            return;
+        }
+
+        if (ctrl.skipped || state.destroyed) {
+            forceAbort();
+        }
+
+        input.done.then((res) => {
+            mixerDone = true;
+            mixerResult = res;
+            if (res?.aborted && !ffmpegClosed) {
+                killFfmpeg(ffmpeg);
+                if (isMusic && state.musicHelperProc) {
+                    killFfmpeg(state.musicHelperProc);
+                    state.musicHelperProc = null;
+                }
+                if (!safetyTimer) {
+                    safetyTimer = setTimeout(() => settle(), 1500);
+                }
+            }
+            trySettle();
+        });
 
         ffmpeg.stderr.on('data', (chunk) => {
             if (stderrBuf.length < 1024) {
@@ -410,6 +606,13 @@ function runFfmpegPlayback(state, ffmpeg) {
 
         ffmpeg.stdout.on('data', (chunk) => {
             bytesEmitted += chunk.length;
+            if (!firstByteReceived) {
+                firstByteReceived = true;
+                if (bufferingTimer) {
+                    clearTimeout(bufferingTimer);
+                    bufferingTimer = null;
+                }
+            }
         });
 
         ffmpeg.stdout.on('error', (err) => {
@@ -420,78 +623,54 @@ function runFfmpegPlayback(state, ffmpeg) {
 
         ffmpeg.on('error', (err) => {
             console.error(`ffmpeg spawn error in guild ${state.guildId}:`, err?.message || err);
-            try {
-                state.player.stop(true);
-            } catch {}
-            finish({ ok: false, skipped: state.currentSkipped, error: err });
+            spawnError = err;
+            ffmpegClosed = true;
+            if (input) input.abort();
+            trySettle();
         });
 
         ffmpeg.on('close', (code) => {
             ffmpegClosed = true;
             ffmpegExitCode = code;
-            if (code && code !== 0 && !state.currentSkipped && stderrBuf.trim()) {
+            if (code && code !== 0 && !ctrl.skipped && stderrBuf.trim()) {
                 console.warn(`ffmpeg exited (${code}) in guild ${state.guildId}: ${stderrBuf.trim().slice(0, 250)}`);
             }
-            if (idlePending && !settled) {
-                resolveAfterIdle();
-                return;
+            if ((code && code !== 0 && !ctrl.skipped) || ctrl.skipped) {
+                if (input) input.abort();
             }
-            if (code && code !== 0 && !state.currentSkipped && !enteredPlaying && !settled) {
-                try {
-                    state.player.stop(true);
-                } catch {}
-                finish({
-                    ok: false,
-                    skipped: false,
-                    error: new Error(stderrBuf.trim().slice(0, 250) || `ffmpeg exited with code ${code}`),
-                });
-            }
+            trySettle();
         });
 
-        state.player.once(AudioPlayerStatus.Playing, onPlaying);
-        state.player.once(AudioPlayerStatus.Idle, onIdle);
-        state.player.once('error', onPlayerError);
-
         bufferingTimer = setTimeout(() => {
-            if (!settled && !enteredPlaying) {
-                try {
-                    state.player.stop(true);
-                } catch {}
-                finish({
-                    ok: false,
-                    skipped: false,
-                    error: new Error('audio stream timed out while buffering'),
-                });
+            if (!settled && !firstByteReceived) {
+                timedOut = true;
+                if (input) input.abort();
+                killFfmpeg(ffmpeg);
+                if (isMusic && state.musicHelperProc) {
+                    killFfmpeg(state.musicHelperProc);
+                    state.musicHelperProc = null;
+                }
+                if (!safetyTimer) {
+                    safetyTimer = setTimeout(() => settle(), 1500);
+                }
             }
         }, 25000);
-
-        try {
-            const resource = createAudioResource(ffmpeg.stdout, {
-                inputType: StreamType.Raw,
-                inlineVolume: true,
-            });
-            const { volume } = getGuildVoiceSettings(state.guildId);
-            if (resource.volume) {
-                resource.volume.setVolumeLogarithmic(volume / 100);
-            }
-            state.currentResource = resource;
-            state.player.play(resource);
-        } catch (err) {
-            finish({ ok: false, skipped: state.currentSkipped, error: err });
-        }
     });
 }
 
-function playFfmpegStream(state, ffmpegArgs) {
+function playFfmpegStream(state, ffmpegArgs, { channel = 'music', control = null } = {}) {
     const ffmpeg = spawn(resolveFfmpegPath(), ffmpegArgs, {
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
         env: getChildProcessEnv(),
     });
-    return runFfmpegPlayback(state, ffmpeg);
+    return runTrackPlayback(state, channel, ffmpeg, control);
 }
 
-async function playFfmpegInput(state, { buffer = null, stream = null, format = 'mp3', speed = 1.0, needsAtempo = false } = {}) {
+async function playFfmpegInput(
+    state,
+    { buffer = null, stream = null, format = 'mp3', speed = 1.0, needsAtempo = false, channel = 'tts', control = null } = {}
+) {
     const { normalize } = getGuildVoiceSettings(state.guildId);
     const ffmpegArgs = [
         '-hide_banner',
@@ -529,7 +708,7 @@ async function playFfmpegInput(state, { buffer = null, stream = null, format = '
 
     if (buffer) {
         ffmpeg.stdin.end(buffer);
-        return runFfmpegPlayback(state, ffmpeg);
+        return runTrackPlayback(state, channel, ffmpeg, control);
     }
 
     if (stream) {
@@ -543,22 +722,26 @@ async function playFfmpegInput(state, { buffer = null, stream = null, format = '
                 if (!stream.destroyed) stream.destroy();
             } catch {}
         };
-        const outcome = await runFfmpegPlayback(state, ffmpeg);
+        const outcome = await runTrackPlayback(state, channel, ffmpeg, control);
         cleanupStream();
         return outcome;
     }
 
     try { ffmpeg.stdin.end(); } catch {}
-    return runFfmpegPlayback(state, ffmpeg);
+    return runTrackPlayback(state, channel, ffmpeg, control);
 }
 
 function playFfmpegBuffer(state, inputBuffer, opts = {}) {
     return playFfmpegInput(state, { buffer: inputBuffer, format: 'mp3', ...opts });
 }
 
-async function playYtdlpPipe(state, originalUrl) {
+async function playYtdlpPipe(state, originalUrl, control = null) {
     const { getCookieArgs, getYtdlpRuntimeArgs } = require('./ytdlpHelper');
     const ytdlp = await ensureYtdlpCommand();
+    if (control?.skipped || state.destroyed) {
+        return { ok: false, skipped: true };
+    }
+
     const yt = spawn(
         ytdlp.command,
         [
@@ -585,7 +768,7 @@ async function playYtdlpPipe(state, originalUrl) {
         }
     );
 
-    state.currentHelperProc = yt;
+    state.musicHelperProc = yt;
 
     const { normalize } = getGuildVoiceSettings(state.guildId);
     const ffmpeg = spawn(
@@ -627,7 +810,7 @@ async function playYtdlpPipe(state, originalUrl) {
 
     yt.stdout.pipe(ffmpeg.stdin);
 
-    return runFfmpegPlayback(state, ffmpeg);
+    return runTrackPlayback(state, 'music', ffmpeg, control);
 }
 
 function prefetchTtsItem(item) {
@@ -642,87 +825,27 @@ function prefetchTtsItem(item) {
     }
 }
 
-async function processQueue(guildId) {
+async function processMusicQueue(guildId) {
     const state = guildStates.get(guildId);
-    if (!state || state.processing || state.destroyed) return;
+    if (!state || state.musicProcessing || state.destroyed) return;
 
-    state.processing = true;
+    state.musicProcessing = true;
+    let lastWasSkipped = false;
 
     try {
-        while (!state.destroyed && state.queue.length > 0) {
+        while (!state.destroyed && state.musicQueue.length > 0) {
             if (state.idleTimer) {
                 clearTimeout(state.idleTimer);
                 state.idleTimer = null;
             }
 
-            const item = state.queue.shift();
-            state.current = item;
-            state.currentSkipped = false;
+            const item = state.musicQueue.shift();
+            const control = { skipped: false, abort: null };
+            state.currentMusic = item;
+            state.musicControl = control;
+            lastWasSkipped = false;
 
-            if (state.queue[0]?.type === 'tts') {
-                prefetchTtsItem(state.queue[0]);
-            }
-
-            if (item.type === 'tts') {
-                let reactPromise = null;
-                try {
-                    const synth = await (item.audioPromise || synthesizeTtsPlayback({
-                        text: item.text,
-                        voice: item.voice,
-                        lang: item.lang,
-                        speed: item.speed,
-                        engine: item.engine,
-                    }));
-                    if (synth?.error) {
-                        throw synth.error;
-                    }
-
-                    if (state.destroyed || state.currentSkipped) {
-                        continue;
-                    }
-
-                    reactPromise = item.message?.react
-                        ? item.message.react('🗣️').then(() => true).catch(() => false)
-                        : Promise.resolve(false);
-
-                    const outcome = await playFfmpegInput(state, {
-                        buffer: synth.buffer,
-                        stream: synth.stream,
-                        format: synth.format || 'mp3',
-                        speed: synth.speed,
-                        needsAtempo: synth.needsAtempo,
-                    });
-
-                    const reactedSpeaking = await reactPromise;
-                    if (reactedSpeaking && item.message?.reactions) {
-                        const botId = item.message.client?.user?.id;
-                        if (botId) {
-                            await item.message.reactions.cache.get('🗣️')?.users?.remove(botId).catch(() => {});
-                        }
-                    }
-
-                    if (outcome.ok && !outcome.skipped && !state.destroyed && item.message?.react) {
-                        await item.message.react('🤐').catch(() => {});
-                    } else if (!outcome.ok && !outcome.skipped && !state.destroyed && item.message?.react) {
-                        await item.message.react('❌').catch(() => {});
-                    }
-                } catch (err) {
-                    console.error(`TTS playback error in guild ${guildId}:`, err?.message || err);
-                    const reactedSpeaking = reactPromise ? await reactPromise.catch(() => false) : false;
-                    if (reactedSpeaking && item.message?.reactions) {
-                        const botId = item.message.client?.user?.id;
-                        if (botId) {
-                            await item.message.reactions.cache.get('🗣️')?.users?.remove(botId).catch(() => {});
-                        }
-                    }
-                    if (!state.destroyed && !state.currentSkipped && item.message?.react) {
-                        await item.message.react('❌').catch(() => {});
-                    }
-                } finally {
-                    await safeCleanup(item.cleanup);
-                    state.current = null;
-                }
-            } else if (item.type === 'media') {
+            if (item.type === 'media') {
                 try {
                     let input = null;
                     let isRemote = false;
@@ -739,6 +862,11 @@ async function processQueue(guildId) {
                         isRemote = true;
                     } else {
                         throw new Error('Media queue item has neither filePath nor sourceUrl');
+                    }
+
+                    if (state.destroyed || control.skipped) {
+                        lastWasSkipped = true;
+                        continue;
                     }
 
                     const { normalize } = getGuildVoiceSettings(state.guildId);
@@ -786,12 +914,14 @@ async function processQueue(guildId) {
                             'pipe:1',
                         ];
 
-                    await playFfmpegStream(state, ffmpegArgs);
+                    const outcome = await playFfmpegStream(state, ffmpegArgs, { channel: 'music', control });
+                    lastWasSkipped = Boolean(outcome?.skipped || control.skipped);
                 } catch (err) {
                     console.error(`Media playback error in guild ${guildId}:`, err?.message || err);
                 } finally {
                     await safeCleanup(item.cleanup);
-                    state.current = null;
+                    state.currentMusic = null;
+                    state.musicControl = null;
                 }
             } else if (item.type === 'stream') {
                 try {
@@ -800,6 +930,12 @@ async function processQueue(guildId) {
                     if (!validation.ok) {
                         throw new Error(validation.error || 'Invalid stream URL');
                     }
+
+                    if (state.destroyed || control.skipped) {
+                        lastWasSkipped = true;
+                        continue;
+                    }
+
                     const { normalize } = getGuildVoiceSettings(state.guildId);
                     const headerStr = sanitizeHttpHeaders(item.headers);
                     const ffmpegArgs = [
@@ -833,33 +969,140 @@ async function processQueue(guildId) {
                         '2',
                         'pipe:1',
                     ];
-                    const outcome = await playFfmpegStream(state, ffmpegArgs);
-                    if (!outcome.ok && !outcome.skipped && !state.destroyed && item.originalUrl) {
+                    const outcome = await playFfmpegStream(state, ffmpegArgs, { channel: 'music', control });
+                    lastWasSkipped = Boolean(outcome?.skipped || control.skipped);
+                    if (!outcome.ok && !outcome.skipped && !control.skipped && !state.destroyed && item.originalUrl) {
                         console.warn(
                             `Direct stream failed in guild ${guildId} (${outcome.error?.message || 'unknown error'}); falling back to yt-dlp pipe.`
                         );
                         evictCachedStreamInfo(item.originalUrl);
-                        await playYtdlpPipe(state, item.originalUrl);
+                        const fbOutcome = await playYtdlpPipe(state, item.originalUrl, control);
+                        lastWasSkipped = Boolean(fbOutcome?.skipped || control.skipped);
                     }
                 } catch (err) {
                     console.error(`Stream playback error in guild ${guildId}:`, err?.message || err);
                 } finally {
                     await safeCleanup(item.cleanup);
-                    state.current = null;
+                    state.currentMusic = null;
+                    state.musicControl = null;
                 }
             } else {
                 await safeCleanup(item.cleanup);
-                state.current = null;
+                state.currentMusic = null;
+                state.musicControl = null;
             }
         }
     } finally {
-        state.processing = false;
-        state.current = null;
+        state.musicProcessing = false;
+        state.currentMusic = null;
+        state.musicControl = null;
         if (!state.destroyed && guildStates.has(guildId)) {
-            if (state.queue.length > 0) {
-                processQueue(guildId);
+            if (state.musicQueue.length > 0) {
+                processMusicQueue(guildId);
             } else {
-                scheduleIdleLeave(guildId, state);
+                maybeFinishMixer(guildId, state, { forceStop: lastWasSkipped });
+            }
+        }
+    }
+}
+
+async function processTtsQueue(guildId) {
+    const state = guildStates.get(guildId);
+    if (!state || state.ttsProcessing || state.destroyed) return;
+
+    state.ttsProcessing = true;
+    let lastWasSkipped = false;
+
+    try {
+        while (!state.destroyed && state.ttsQueue.length > 0) {
+            if (state.idleTimer) {
+                clearTimeout(state.idleTimer);
+                state.idleTimer = null;
+            }
+
+            const item = state.ttsQueue.shift();
+            const control = { skipped: false, abort: null };
+            state.currentTts = item;
+            state.ttsControl = control;
+            lastWasSkipped = false;
+
+            if (state.ttsQueue[0]?.type === 'tts') {
+                prefetchTtsItem(state.ttsQueue[0]);
+            }
+
+            let reactPromise = null;
+            try {
+                const synth = await (item.audioPromise || synthesizeTtsPlayback({
+                    text: item.text,
+                    voice: item.voice,
+                    lang: item.lang,
+                    speed: item.speed,
+                    engine: item.engine,
+                }));
+                if (synth?.error) {
+                    throw synth.error;
+                }
+
+                if (state.destroyed || control.skipped) {
+                    lastWasSkipped = true;
+                    continue;
+                }
+
+                reactPromise = item.message?.react
+                    ? item.message.react('🗣️').then(() => true).catch(() => false)
+                    : Promise.resolve(false);
+
+                const outcome = await playFfmpegInput(state, {
+                    buffer: synth.buffer,
+                    stream: synth.stream,
+                    format: synth.format || 'mp3',
+                    speed: synth.speed,
+                    needsAtempo: synth.needsAtempo,
+                    channel: 'tts',
+                    control,
+                });
+                lastWasSkipped = Boolean(outcome?.skipped || control.skipped);
+
+                const reactedSpeaking = await reactPromise;
+                if (reactedSpeaking && item.message?.reactions) {
+                    const botId = item.message.client?.user?.id;
+                    if (botId) {
+                        await item.message.reactions.cache.get('🗣️')?.users?.remove(botId).catch(() => {});
+                    }
+                }
+
+                if (outcome.ok && !outcome.skipped && !state.destroyed && item.message?.react) {
+                    await item.message.react('🤐').catch(() => {});
+                } else if (!outcome.ok && !outcome.skipped && !state.destroyed && item.message?.react) {
+                    await item.message.react('❌').catch(() => {});
+                }
+            } catch (err) {
+                console.error(`TTS playback error in guild ${guildId}:`, err?.message || err);
+                const reactedSpeaking = reactPromise ? await reactPromise.catch(() => false) : false;
+                if (reactedSpeaking && item.message?.reactions) {
+                    const botId = item.message.client?.user?.id;
+                    if (botId) {
+                        await item.message.reactions.cache.get('🗣️')?.users?.remove(botId).catch(() => {});
+                    }
+                }
+                if (!state.destroyed && !control.skipped && item.message?.react) {
+                    await item.message.react('❌').catch(() => {});
+                }
+            } finally {
+                await safeCleanup(item.cleanup);
+                state.currentTts = null;
+                state.ttsControl = null;
+            }
+        }
+    } finally {
+        state.ttsProcessing = false;
+        state.currentTts = null;
+        state.ttsControl = null;
+        if (!state.destroyed && guildStates.has(guildId)) {
+            if (state.ttsQueue.length > 0) {
+                processTtsQueue(guildId);
+            } else {
+                maybeFinishMixer(guildId, state, { forceStop: lastWasSkipped });
             }
         }
     }
@@ -920,7 +1163,7 @@ async function preJoinVoiceChannel(guild, voiceChannel) {
             const humanCount = oldChannel?.members
                 ? oldChannel.members.filter(m => !m.user.bot).size
                 : 0;
-            const canMove = !state.processing && !state.current && state.queue.length === 0 && humanCount === 0;
+            const canMove = !isStateBusy(state) && humanCount === 0;
             if (!canMove) {
                 return { ok: false, error: 'bot is currently busy in another voice channel.' };
             }
@@ -942,14 +1185,14 @@ async function preJoinVoiceChannel(guild, voiceChannel) {
                 });
                 await state.connectingPromise;
             } catch (err) {
-                if (!state.processing && state.queue.length === 0) {
+                if (!isStateBusy(state)) {
                     cleanupState(guild.id);
                 }
                 return { ok: false, error: err?.message || 'failed to join voice channel.' };
             }
         }
 
-        if (!state.processing && !state.current && state.queue.length === 0) {
+        if (!isStateBusy(state)) {
             scheduleIdleLeave(guild.id, state);
         }
 
@@ -985,10 +1228,12 @@ async function enqueueItem(guild, voiceChannel, item) {
         state = createGuildState(guild.id);
     }
 
+    const channel = item.type === 'tts' ? 'tts' : 'music';
+
     // Single-flight VC join lock
     if (state.connectingPromise) {
         if (state.connectingChannelId === voiceChannel.id) {
-            if (item.type === 'tts' && state.queue.length < 2) {
+            if (channel === 'tts' && state.ttsQueue.length < 2) {
                 prefetchTtsItem(item);
             }
             try {
@@ -1016,7 +1261,7 @@ async function enqueueItem(guild, voiceChannel, item) {
         const humanCount = oldChannel?.members
             ? oldChannel.members.filter(m => !m.user.bot).size
             : 0;
-        const canMove = !state.processing && !state.current && state.queue.length === 0 && humanCount === 0;
+        const canMove = !isStateBusy(state) && humanCount === 0;
         if (!canMove) {
             return { ok: false, error: 'bot is currently busy in another voice channel.' };
         }
@@ -1030,9 +1275,9 @@ async function enqueueItem(guild, voiceChannel, item) {
         state.connection.state.status === VoiceConnectionStatus.Destroyed ||
         state.channelId !== voiceChannel.id;
 
-    // Prefetch TTS audio only when joining VC or waiting behind another queued item;
-    // when already connected and idle, let processQueue stream straight from HTTP for minimum TTFB.
-    if (item.type === 'tts' && state.queue.length < 2 && (needsJoin || state.processing || state.queue.length > 0)) {
+    // Prefetch TTS audio only when joining VC or waiting behind another queued TTS item;
+    // when TTS channel is idle (even if music is playing!), stream straight from HTTP for minimum TTFB.
+    if (channel === 'tts' && state.ttsQueue.length < 2 && (needsJoin || state.ttsProcessing || state.ttsQueue.length > 0)) {
         prefetchTtsItem(item);
     }
 
@@ -1045,65 +1290,185 @@ async function enqueueItem(guild, voiceChannel, item) {
             });
             await state.connectingPromise;
         } catch (err) {
-            if (!state.processing && state.queue.length === 0) {
+            if (!isStateBusy(state)) {
                 cleanupState(guild.id);
             }
             return { ok: false, error: err.message || 'failed to join voice channel.' };
         }
     }
 
-    const nowPlaying = !state.processing && !state.current && state.queue.length === 0;
-    state.queue.push(item);
-    const position = nowPlaying ? 0 : state.queue.length;
-
-    if (!state.processing) {
-        processQueue(guild.id);
+    if (channel === 'tts') {
+        const nowPlaying = !state.ttsProcessing && !state.currentTts && state.ttsQueue.length === 0;
+        state.ttsQueue.push(item);
+        const position = nowPlaying ? 0 : state.ttsQueue.length;
+        if (!state.ttsProcessing) {
+            processTtsQueue(guild.id);
+        }
+        return { ok: true, position, nowPlaying, channel: 'tts' };
     }
 
-    return { ok: true, position, nowPlaying };
-}
-
-function skip(guildId) {
-    const state = guildStates.get(guildId);
-    if (!state || (!state.current && !state.processing)) {
-        return { ok: false, skippedTitle: null };
+    const nowPlaying = !state.musicProcessing && !state.currentMusic && state.musicQueue.length === 0;
+    state.musicQueue.push(item);
+    const position = nowPlaying ? 0 : state.musicQueue.length;
+    if (!state.musicProcessing) {
+        processMusicQueue(guild.id);
     }
-
-    const skippedTitle = state.current?.title || 'current track';
-    state.currentSkipped = true;
-    killFfmpeg(state.currentFfmpeg);
-    killFfmpeg(state.currentHelperProc);
-    state.currentHelperProc = null;
-    try {
-        state.player.stop(true);
-    } catch {}
-
-    return { ok: true, skippedTitle };
+    return { ok: true, position, nowPlaying, channel: 'music' };
 }
 
-function stop(guildId) {
+function normalizeSkipTarget(target) {
+    const val = String(target || 'auto').trim().toLowerCase();
+    if (['music', 'tts', 'all', 'auto'].includes(val)) return val;
+    return 'auto';
+}
+
+function normalizeStopTarget(target) {
+    const val = String(target || 'all').trim().toLowerCase();
+    if (['music', 'tts', 'all'].includes(val)) return val;
+    return 'all';
+}
+
+function skip(guildId, target = 'auto') {
     const state = guildStates.get(guildId);
     if (!state) {
-        return { ok: false, clearedCount: 0 };
+        return { ok: false, skippedTitle: null, skippedChannel: null, skippedItems: [] };
     }
 
-    const queued = state.queue.splice(0, state.queue.length);
-    for (const item of queued) {
-        safeCleanup(item.cleanup);
+    const mode = normalizeSkipTarget(target);
+    const skippedItems = [];
+
+    const skipChannel = (ch) => {
+        if (ch === 'music') {
+            if (!state.currentMusic && !state.musicProcessing) return null;
+            const title = state.currentMusic?.title || 'current track';
+            if (state.musicControl) {
+                abortControl(state.musicControl);
+            }
+            killFfmpeg(state.musicFfmpeg);
+            killFfmpeg(state.musicHelperProc);
+            state.musicHelperProc = null;
+            state.mixer?.removeInput('music');
+            return { channel: 'music', title };
+        }
+        if (ch === 'tts') {
+            if (!state.currentTts && !state.ttsProcessing) return null;
+            const title = state.currentTts?.title || 'current TTS';
+            if (state.ttsControl) {
+                abortControl(state.ttsControl);
+            }
+            killFfmpeg(state.ttsFfmpeg);
+            state.mixer?.removeInput('tts');
+            return { channel: 'tts', title };
+        }
+        return null;
+    };
+
+    if (mode === 'auto') {
+        const musicActive = Boolean(state.currentMusic || state.musicProcessing);
+        const res = musicActive ? skipChannel('music') : skipChannel('tts');
+        if (res) skippedItems.push(res);
+    } else if (mode === 'music') {
+        const res = skipChannel('music');
+        if (res) skippedItems.push(res);
+    } else if (mode === 'tts') {
+        const res = skipChannel('tts');
+        if (res) skippedItems.push(res);
+    } else if (mode === 'all') {
+        const m = skipChannel('music');
+        if (m) skippedItems.push(m);
+        const t = skipChannel('tts');
+        if (t) skippedItems.push(t);
     }
 
-    const hadCurrent = Boolean(state.current || state.processing);
-    if (hadCurrent) {
-        state.currentSkipped = true;
-        killFfmpeg(state.currentFfmpeg);
-        killFfmpeg(state.currentHelperProc);
-        state.currentHelperProc = null;
+    if (skippedItems.length === 0) {
+        return { ok: false, skippedTitle: null, skippedChannel: null, skippedItems: [] };
+    }
+
+    // Only stop the shared player/mixer immediately if no channel has active playback or queued items remaining.
+    const skippedMusic = skippedItems.some(i => i.channel === 'music');
+    const skippedTts = skippedItems.some(i => i.channel === 'tts');
+    const musicRemaining = (skippedMusic ? false : Boolean(state.currentMusic || state.musicProcessing)) || state.musicQueue.length > 0;
+    const ttsRemaining = (skippedTts ? false : Boolean(state.currentTts || state.ttsProcessing)) || state.ttsQueue.length > 0;
+
+    if (!musicRemaining && !ttsRemaining && state.mixer) {
+        const activeMixer = state.mixer;
+        state.mixer = null;
+        state.currentResource = null;
+        activeMixer.destroy();
         try {
             state.player.stop(true);
         } catch {}
     }
 
-    return { ok: hadCurrent || queued.length > 0, clearedCount: queued.length };
+    return {
+        ok: true,
+        skippedTitle: skippedItems[0].title,
+        skippedChannel: skippedItems[0].channel,
+        skippedItems,
+    };
+}
+
+function stop(guildId, target = 'all') {
+    const mode = normalizeStopTarget(target);
+    const state = guildStates.get(guildId);
+    if (!state) {
+        return { ok: false, clearedCount: 0, target: mode };
+    }
+
+    let clearedCount = 0;
+    let hadActive = false;
+
+    const stopMusic = mode === 'all' || mode === 'music';
+    const stopTts = mode === 'all' || mode === 'tts';
+
+    if (stopMusic) {
+        const queued = state.musicQueue.splice(0, state.musicQueue.length);
+        clearedCount += queued.length;
+        for (const item of queued) {
+            safeCleanup(item.cleanup);
+        }
+        if (state.currentMusic || state.musicProcessing) {
+            hadActive = true;
+            abortControl(state.musicControl);
+            killFfmpeg(state.musicFfmpeg);
+            killFfmpeg(state.musicHelperProc);
+            state.musicHelperProc = null;
+            state.mixer?.removeInput('music');
+        }
+    }
+
+    if (stopTts) {
+        const queued = state.ttsQueue.splice(0, state.ttsQueue.length);
+        clearedCount += queued.length;
+        for (const item of queued) {
+            safeCleanup(item.cleanup);
+        }
+        if (state.currentTts || state.ttsProcessing) {
+            hadActive = true;
+            abortControl(state.ttsControl);
+            killFfmpeg(state.ttsFfmpeg);
+            state.mixer?.removeInput('tts');
+        }
+    }
+
+    const otherBusy =
+        mode === 'all'
+            ? false
+            : (stopMusic
+                ? Boolean(state.ttsProcessing || state.currentTts || state.ttsQueue.length > 0)
+                : Boolean(state.musicProcessing || state.currentMusic || state.musicQueue.length > 0));
+
+    if (!otherBusy && state.mixer) {
+        const activeMixer = state.mixer;
+        state.mixer = null;
+        state.currentResource = null;
+        activeMixer.destroy();
+        try {
+            state.player.stop(true);
+        } catch {}
+    }
+
+    return { ok: hadActive || clearedCount > 0, clearedCount, target: mode };
 }
 
 function leave(guildId) {
@@ -1121,6 +1486,12 @@ function getQueueState(guildId) {
         return {
             connected: false,
             channelId: null,
+            currentMusic: null,
+            musicQueue: [],
+            currentTts: null,
+            ttsQueue: [],
+            isMusicPlaying: false,
+            isTtsPlaying: false,
             current: null,
             queue: [],
             isPlaying: false,
@@ -1130,13 +1501,26 @@ function getQueueState(guildId) {
     const connected = Boolean(
         state.connection && state.connection.state.status !== VoiceConnectionStatus.Destroyed
     );
+    const currentMusic = state.currentMusic ? { ...state.currentMusic } : null;
+    const musicQueue = state.musicQueue.map(item => ({ ...item }));
+    const currentTts = state.currentTts ? { ...state.currentTts } : null;
+    const ttsQueue = state.ttsQueue.map(item => ({ ...item }));
+    const isMusicPlaying = Boolean(state.currentMusic || state.musicProcessing);
+    const isTtsPlaying = Boolean(state.currentTts || state.ttsProcessing);
 
     return {
         connected,
         channelId: state.channelId,
-        current: state.current ? { ...state.current } : null,
-        queue: state.queue.map(item => ({ ...item })),
-        isPlaying: Boolean(state.current || state.processing),
+        currentMusic,
+        musicQueue,
+        currentTts,
+        ttsQueue,
+        isMusicPlaying,
+        isTtsPlaying,
+        // Backward-compatible aggregate fields
+        current: currentMusic || currentTts || null,
+        queue: [...musicQueue, ...ttsQueue],
+        isPlaying: Boolean(isMusicPlaying || isTtsPlaying),
     };
 }
 

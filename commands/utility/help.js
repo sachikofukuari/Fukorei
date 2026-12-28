@@ -90,7 +90,7 @@ module.exports = {
             .setColor("#ddbec3")
             .setTitle("Voice, TTS & Media Commands")
             .addFields(
-                { name: "f tts (or /tts)", value: "speak text in VC, switch engine (`f tts engine fast/edge`), set voice (`f tts voice <alias>`)/speed/lang, or toggle auto-TTS (`f tts channel on/off`; `//` skips auto-TTS)" },
+                { name: "f tts (or /tts)", value: "speak text in VC (plays over music at full 100% volume), switch engine (`f tts engine fast/edge`), set voice (`f tts voice <alias>`)/speed/lang, or toggle auto-TTS (`f tts channel on/off`; `//` skips auto-TTS)" },
                 { name: "f voices (or /voices)", value: "list available free EN/VI neural TTS voices" },
                 { name: "f download / dl (or /download)", value: "download a social media video and reply with the MP4" },
                 { name: "f audio / mp3 (or /audio)", value: "extract and reply with the MP3 audio file" },
@@ -98,8 +98,8 @@ module.exports = {
                 { name: "f play / p (or /play)", value: "stream audio directly from a URL or audio/video/voice attachment in your VC" },
                 { name: "f stream / live / radio (or /stream)", value: "stream audio directly from a URL, livestream, or radio link into VC" },
                 { name: "f volume / vol / v (or /volume)", value: "adjust playback volume (0-200%) live or toggle real-time loudness equalizer (`f vol eq on/off`)" },
-                { name: "f skip / s (or /skip)", value: "skip the currently playing TTS or audio track" },
-                { name: "f stop / clear (or /stop)", value: "stop playback and clear the voice queue" },
+                { name: "f skip / s [music|tts|all] (or /skip)", value: "skip the current track (default: music first, else TTS) or a specific channel" },
+                { name: "f stop / clear [all|music|tts] (or /stop)", value: "stop playback and clear queues (default: all, or target music/TTS only)" },
                 { name: "f leave / dc (or /leave)", value: "disconnect the bot from the voice channel" },
                 { name: "f queue / q (or /queue)", value: "view the current voice playback queue" }
             );
