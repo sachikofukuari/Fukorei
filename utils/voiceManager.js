@@ -1,5 +1,6 @@
 const { spawn } = require('child_process');
 const { Events, PermissionsBitField } = require('discord.js');
+const mongoose = require('mongoose');
 const {
     joinVoiceChannel,
     createAudioPlayer,
@@ -14,13 +15,96 @@ const {
 const { synthesizeTtsBuffer, synthesizeTtsPlayback } = require('./ttsManager');
 const { getFfmpegPath, getChildProcessEnv, ensureYtdlpCommand } = require('./binaryResolver');
 const { isOwner } = require('./adminManager');
+const GuildVoiceConfig = require('../schema/guildvoiceschema');
 
 const IDLE_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
 const EMPTY_VC_TIMEOUT_MS = 30 * 1000; // 30 seconds
+const NORMALIZE_AUDIO_FILTER = 'dynaudnorm=f=100:g=5:p=0.7:m=30:s=5';
+const DEFAULT_GUILD_VOICE = { volume: 100, normalize: true };
 
 // Map<guildId, GuildVoiceState>
 const guildStates = new Map();
+// Map<guildId, { volume, normalize }>
+const guildVoiceSettings = new Map();
 let voiceEventsInitialized = false;
+
+function clampVolume(val) {
+    const n = Math.round(Number(val));
+    if (!Number.isFinite(n)) return 100;
+    return Math.max(0, Math.min(200, n));
+}
+
+async function initVoiceSettings() {
+    if (mongoose.connection.readyState !== 1) return;
+    try {
+        const docs = await GuildVoiceConfig.find({});
+        guildVoiceSettings.clear();
+        for (const doc of docs) {
+            if (!doc?.guildId) continue;
+            guildVoiceSettings.set(doc.guildId, {
+                volume: clampVolume(doc.volume ?? DEFAULT_GUILD_VOICE.volume),
+                normalize: typeof doc.normalize === 'boolean' ? doc.normalize : DEFAULT_GUILD_VOICE.normalize,
+            });
+        }
+        console.log(`✅ Loaded ${guildVoiceSettings.size} guild voice setting(s) into cache.`);
+    } catch (err) {
+        console.error('❌ Failed to load guild voice settings:', err?.message || err);
+    }
+}
+
+function getGuildVoiceSettings(guildId) {
+    const cached = guildId ? guildVoiceSettings.get(guildId) : null;
+    if (!cached) return { ...DEFAULT_GUILD_VOICE };
+    return {
+        volume: clampVolume(cached.volume),
+        normalize: typeof cached.normalize === 'boolean' ? cached.normalize : DEFAULT_GUILD_VOICE.normalize,
+    };
+}
+
+async function setGuildVolume(guildId, level) {
+    const clamped = clampVolume(level);
+    const current = getGuildVoiceSettings(guildId);
+    guildVoiceSettings.set(guildId, { volume: clamped, normalize: current.normalize });
+
+    const state = guildStates.get(guildId);
+    const appliedLive = Boolean(state?.currentResource?.volume);
+    if (appliedLive) {
+        state.currentResource.volume.setVolumeLogarithmic(clamped / 100);
+    }
+
+    if (mongoose.connection.readyState === 1) {
+        await GuildVoiceConfig.findOneAndUpdate(
+            { guildId },
+            { guildId, volume: clamped, normalize: current.normalize },
+            { upsert: true, returnDocument: 'after' }
+        );
+    }
+
+    return { volume: clamped, appliedLive };
+}
+
+async function setGuildNormalize(guildId, enabled) {
+    const boolEnabled = Boolean(enabled);
+    const current = getGuildVoiceSettings(guildId);
+    guildVoiceSettings.set(guildId, { volume: current.volume, normalize: boolEnabled });
+
+    if (mongoose.connection.readyState === 1) {
+        await GuildVoiceConfig.findOneAndUpdate(
+            { guildId },
+            { guildId, volume: current.volume, normalize: boolEnabled },
+            { upsert: true, returnDocument: 'after' }
+        );
+    }
+
+    return { normalize: boolEnabled };
+}
+
+function buildAudioFilterArgs({ atempo = null, normalize = true } = {}) {
+    const filters = [];
+    if (atempo !== null && atempo !== undefined) filters.push(`atempo=${atempo}`);
+    if (normalize) filters.push(NORMALIZE_AUDIO_FILTER);
+    return filters.length > 0 ? ['-af', filters.join(',')] : [];
+}
 
 function resolveFfmpegPath() {
     return getFfmpegPath();
@@ -77,6 +161,7 @@ function createGuildState(guildId) {
         player,
         queue: [],
         current: null,
+        currentResource: null,
         currentFfmpeg: null,
         currentHelperProc: null,
         currentSkipped: false,
@@ -123,6 +208,7 @@ function cleanupState(guildId) {
 
     state.channelId = null;
     state.current = null;
+    state.currentResource = null;
     guildStates.delete(guildId);
 }
 
@@ -267,6 +353,7 @@ function runFfmpegPlayback(state, ffmpeg) {
                 killFfmpeg(state.currentHelperProc);
                 state.currentHelperProc = null;
             }
+            state.currentResource = null;
             resolve(outcome);
         };
 
@@ -381,7 +468,13 @@ function runFfmpegPlayback(state, ffmpeg) {
         try {
             const resource = createAudioResource(ffmpeg.stdout, {
                 inputType: StreamType.Raw,
+                inlineVolume: true,
             });
+            const { volume } = getGuildVoiceSettings(state.guildId);
+            if (resource.volume) {
+                resource.volume.setVolumeLogarithmic(volume / 100);
+            }
+            state.currentResource = resource;
             state.player.play(resource);
         } catch (err) {
             finish({ ok: false, skipped: state.currentSkipped, error: err });
@@ -399,6 +492,7 @@ function playFfmpegStream(state, ffmpegArgs) {
 }
 
 async function playFfmpegInput(state, { buffer = null, stream = null, format = 'mp3', speed = 1.0, needsAtempo = false } = {}) {
+    const { normalize } = getGuildVoiceSettings(state.guildId);
     const ffmpegArgs = [
         '-hide_banner',
         '-loglevel',
@@ -415,7 +509,7 @@ async function playFfmpegInput(state, { buffer = null, stream = null, format = '
         '-i',
         'pipe:0',
         '-vn',
-        ...(needsAtempo ? ['-filter:a', `atempo=${speed}`] : []),
+        ...buildAudioFilterArgs({ atempo: needsAtempo ? speed : null, normalize }),
         '-f',
         's16le',
         '-ar',
@@ -493,6 +587,7 @@ async function playYtdlpPipe(state, originalUrl) {
 
     state.currentHelperProc = yt;
 
+    const { normalize } = getGuildVoiceSettings(state.guildId);
     const ffmpeg = spawn(
         resolveFfmpegPath(),
         [
@@ -504,6 +599,7 @@ async function playYtdlpPipe(state, originalUrl) {
             '-vn',
             '-analyzeduration',
             '0',
+            ...buildAudioFilterArgs({ normalize }),
             '-f',
             's16le',
             '-ar',
@@ -645,6 +741,7 @@ async function processQueue(guildId) {
                         throw new Error('Media queue item has neither filePath nor sourceUrl');
                     }
 
+                    const { normalize } = getGuildVoiceSettings(state.guildId);
                     const ffmpegArgs = isRemote
                         ? [
                             '-user_agent',
@@ -660,6 +757,7 @@ async function processQueue(guildId) {
                             '-vn',
                             '-analyzeduration',
                             '0',
+                            ...buildAudioFilterArgs({ normalize }),
                             '-loglevel',
                             'error',
                             '-f',
@@ -676,6 +774,7 @@ async function processQueue(guildId) {
                             '-vn',
                             '-analyzeduration',
                             '0',
+                            ...buildAudioFilterArgs({ normalize }),
                             '-loglevel',
                             'error',
                             '-f',
@@ -701,6 +800,7 @@ async function processQueue(guildId) {
                     if (!validation.ok) {
                         throw new Error(validation.error || 'Invalid stream URL');
                     }
+                    const { normalize } = getGuildVoiceSettings(state.guildId);
                     const headerStr = sanitizeHttpHeaders(item.headers);
                     const ffmpegArgs = [
                         '-hide_banner',
@@ -724,6 +824,7 @@ async function processQueue(guildId) {
                         '0',
                         '-probesize',
                         '16384',
+                        ...buildAudioFilterArgs({ normalize }),
                         '-f',
                         's16le',
                         '-ar',
@@ -1064,6 +1165,11 @@ function canControlVoice(guild, member, userId) {
 
 module.exports = {
     initVoiceEvents,
+    initVoiceSettings,
+    getGuildVoiceSettings,
+    setGuildVolume,
+    setGuildNormalize,
+    NORMALIZE_AUDIO_FILTER,
     preJoinVoiceChannel,
     enqueueItem,
     skip,

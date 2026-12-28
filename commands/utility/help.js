@@ -97,6 +97,7 @@ module.exports = {
                 { name: "f clip / cut (or /clip)", value: "clip an audio segment (`f clip mm:ss mm:ss [url]` or reply to audio/video/link)" },
                 { name: "f play / p (or /play)", value: "stream audio directly from a URL or audio/video/voice attachment in your VC" },
                 { name: "f stream / live / radio (or /stream)", value: "stream audio directly from a URL, livestream, or radio link into VC" },
+                { name: "f volume / vol / v (or /volume)", value: "adjust playback volume (0-200%) live or toggle real-time loudness equalizer (`f vol eq on/off`)" },
                 { name: "f skip / s (or /skip)", value: "skip the currently playing TTS or audio track" },
                 { name: "f stop / clear (or /stop)", value: "stop playback and clear the voice queue" },
                 { name: "f leave / dc (or /leave)", value: "disconnect the bot from the voice channel" },

@@ -12,7 +12,7 @@ const { initSettings, isEphemeral } = require('./utils/settingsManager');
 const { initAdminData, isBlacklisted, isCommandDisabled } = require('./utils/adminManager');
 const { initAiMemory } = require('./utils/aiMemoryManager');
 const { initTtsSettings, handleAutoTtsMessage } = require('./utils/ttsManager');
-const { initVoiceEvents, enqueueItem } = require('./utils/voiceManager');
+const { initVoiceEvents, initVoiceSettings, enqueueItem } = require('./utils/voiceManager');
 const { extractPlayableAttachment } = require('./utils/ytdlpHelper');
 const { warmupBinaries } = require('./utils/binaryResolver');
 const {
@@ -106,6 +106,8 @@ client.on(Events.ClientReady, async () => {
             await initAiMemory();
             // Load TTS user settings and guild auto-TTS channels
             await initTtsSettings();
+            // Load guild voice volume and loudness equalizer settings
+            await initVoiceSettings();
         } catch (err) {
             console.error('❌ Database connection error:', err);
         }
