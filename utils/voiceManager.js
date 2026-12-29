@@ -435,7 +435,7 @@ async function connectToChannel(guild, voiceChannel, state) {
     state.channelId = voiceChannel.id;
 }
 
-function runTrackPlayback(state, channel, ffmpeg, control = null) {
+function runTrackPlayback(state, channel, ffmpeg, control = null, { onAbort = null } = {}) {
     const ctrl = control || { skipped: false, abort: null };
     const isMusic = channel === 'music';
 
@@ -552,6 +552,9 @@ function runTrackPlayback(state, channel, ffmpeg, control = null) {
 
         const forceAbort = () => {
             ctrl.skipped = true;
+            if (typeof onAbort === 'function') {
+                try { onAbort(); } catch {}
+            }
             if (input) {
                 input.abort();
             }
@@ -672,7 +675,7 @@ function playFfmpegStream(state, ffmpegArgs, { channel = 'music', control = null
 
 async function playFfmpegInput(
     state,
-    { buffer = null, stream = null, format = 'mp3', speed = 1.0, needsAtempo = false, channel = 'tts', control = null } = {}
+    { buffer = null, stream = null, format = 'mp3', speed = 1.0, needsAtempo = false, channel = 'tts', control = null, onAbort = null } = {}
 ) {
     const { normalize } = getGuildVoiceSettings(state.guildId);
     const ffmpegArgs = [
@@ -711,27 +714,32 @@ async function playFfmpegInput(
 
     if (buffer) {
         ffmpeg.stdin.end(buffer);
-        return runTrackPlayback(state, channel, ffmpeg, control);
+        return runTrackPlayback(state, channel, ffmpeg, control, { onAbort });
     }
 
     if (stream) {
-        stream.on('error', () => {
-            try { ffmpeg.stdin.destroy(); } catch {}
-            try { killFfmpeg(ffmpeg); } catch {}
-        });
-        stream.pipe(ffmpeg.stdin);
         const cleanupStream = () => {
             try {
                 if (!stream.destroyed) stream.destroy();
             } catch {}
         };
-        const outcome = await runTrackPlayback(state, channel, ffmpeg, control);
+        stream.on('error', () => {
+            try { ffmpeg.stdin.destroy(); } catch {}
+            try { killFfmpeg(ffmpeg); } catch {}
+        });
+        stream.pipe(ffmpeg.stdin);
+        const outcome = await runTrackPlayback(state, channel, ffmpeg, control, {
+            onAbort: () => {
+                cleanupStream();
+                if (typeof onAbort === 'function') onAbort();
+            },
+        });
         cleanupStream();
         return outcome;
     }
 
     try { ffmpeg.stdin.end(); } catch {}
-    return runTrackPlayback(state, channel, ffmpeg, control);
+    return runTrackPlayback(state, channel, ffmpeg, control, { onAbort });
 }
 
 function playFfmpegBuffer(state, inputBuffer, opts = {}) {
@@ -817,7 +825,7 @@ async function playYtdlpPipe(state, originalUrl, control = null) {
 }
 
 function prefetchTtsItem(item) {
-    if (item?.type === 'tts' && !item.audioPromise) {
+    if (item?.type === 'tts' && !item.audioPromise && String(item.text || '').length <= 400) {
         item.audioPromise = synthesizeTtsBuffer({
             text: item.text,
             voice: item.voice,
@@ -1024,7 +1032,14 @@ async function processTtsQueue(guildId) {
             }
 
             const item = state.ttsQueue.shift();
-            const control = { skipped: false, abort: null };
+            const synthAbort = new AbortController();
+            const control = {
+                skipped: false,
+                abort: () => {
+                    control.skipped = true;
+                    synthAbort.abort();
+                },
+            };
             state.currentTts = item;
             state.ttsControl = control;
             lastWasSkipped = false;
@@ -1041,12 +1056,17 @@ async function processTtsQueue(guildId) {
                     lang: item.lang,
                     speed: item.speed,
                     engine: item.engine,
+                    signal: synthAbort.signal,
                 }));
                 if (synth?.error) {
                     throw synth.error;
                 }
 
                 if (state.destroyed || control.skipped) {
+                    synthAbort.abort();
+                    if (synth?.stream && !synth.stream.destroyed) {
+                        try { synth.stream.destroy(); } catch {}
+                    }
                     lastWasSkipped = true;
                     continue;
                 }
@@ -1063,6 +1083,7 @@ async function processTtsQueue(guildId) {
                     needsAtempo: synth.needsAtempo,
                     channel: 'tts',
                     control,
+                    onAbort: () => synthAbort.abort(),
                 });
                 lastWasSkipped = Boolean(outcome?.skipped || control.skipped);
 
@@ -1080,7 +1101,15 @@ async function processTtsQueue(guildId) {
                     await item.message.react('❌').catch(() => {});
                 }
             } catch (err) {
-                console.error(`TTS playback error in guild ${guildId}:`, err?.message || err);
+                const abortedBySkip = Boolean(
+                    control.skipped ||
+                    (synthAbort.signal.aborted && (err?.name === 'AbortError' || err?.code === 'ERR_CANCELED'))
+                );
+                if (abortedBySkip) {
+                    lastWasSkipped = true;
+                } else {
+                    console.error(`TTS playback error in guild ${guildId}:`, err?.message || err);
+                }
                 const reactedSpeaking = reactPromise ? await reactPromise.catch(() => false) : false;
                 if (reactedSpeaking && item.message?.reactions) {
                     const botId = item.message.client?.user?.id;
@@ -1088,10 +1117,11 @@ async function processTtsQueue(guildId) {
                         await item.message.reactions.cache.get('🗣️')?.users?.remove(botId).catch(() => {});
                     }
                 }
-                if (!state.destroyed && !control.skipped && item.message?.react) {
+                if (!state.destroyed && !abortedBySkip && item.message?.react) {
                     await item.message.react('❌').catch(() => {});
                 }
             } finally {
+                synthAbort.abort();
                 await safeCleanup(item.cleanup);
                 state.currentTts = null;
                 state.ttsControl = null;

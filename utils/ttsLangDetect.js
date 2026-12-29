@@ -1,4 +1,4 @@
-const MAX_TTS_CHARS = 350;
+const MAX_TTS_CHARS = 4000;
 
 const VI_DIACRITIC_REGEX = /[ăâđêôơưàáạảãầấậẩẫằắặẳẵèéẹẻẽềếệểễìíịỉĩòóọỏõồốộổỗờớợởỡùúụủũừứựửữỳýỵỷỹ]/i;
 const EN_CHAR_REGEX = /[fwzj]/i;
@@ -125,8 +125,12 @@ function sanitizeTtsText(rawText, message = null) {
     text = text.replace(/\|\|/g, '');
     text = text.replace(/[*_~`]/g, '');
 
-    // 9. Collapse whitespace and trim
-    text = text.replace(/\s+/g, ' ').trim();
+    // 9. Preserve paragraph/line breaks as gentle sentence pauses, then collapse whitespace and trim
+    text = text
+        .replace(/\r\n?/g, '\n')
+        .replace(/([^\s.!?…,;:\-–—])\s*\n+\s*/g, '$1. ')
+        .replace(/\s+/g, ' ')
+        .trim();
 
     if (!text || !/[\p{L}\p{N}]/u.test(text)) return '';
 

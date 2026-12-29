@@ -22,7 +22,11 @@ const googleTtsHttp = axios.create({
 const STICKY_LANG_TTL_MS = 5 * 60 * 1000;
 const EDGE_IDLE_TTL_MS = 45_000;
 const EDGE_CIRCUIT_TTL_MS = 120_000;
-const EDGE_SYNTH_TIMEOUT_MS = 3500;
+const EDGE_SYNTH_TIMEOUT_MS = 5000;
+const GOOGLE_CHUNK_MAX_CHARS = 180;
+const EDGE_CHUNK_MAX_CHARS = 550;
+const GOOGLE_MAX_CONCURRENCY = 2;
+const STREAM_PREFETCH_AHEAD = 2;
 
 async function createTtsTempDir() {
     const root = getAppTempRoot();
@@ -524,7 +528,7 @@ async function clearAutoTtsChannels(guildId) {
     return [];
 }
 
-function splitTextIntoChunks(text, maxLen = 180) {
+function splitTextIntoChunks(text, maxLen = GOOGLE_CHUNK_MAX_CHARS) {
     const clean = String(text || '').replace(/\s+/g, ' ').trim();
     if (!clean) return [];
     if (clean.length <= maxLen) return [clean];
@@ -533,15 +537,155 @@ function splitTextIntoChunks(text, maxLen = 180) {
     let remaining = clean;
     while (remaining.length > maxLen) {
         const slice = remaining.slice(0, maxLen);
-        let splitIdx = slice.lastIndexOf(' ');
-        if (splitIdx <= Math.floor(maxLen * 0.4)) {
+        let splitIdx = -1;
+
+        // 1. Strong sentence punctuation followed by space or end of slice
+        const sentenceMin = Math.floor(maxLen * 0.35);
+        const sentenceRe = /[.!?…](?=\s|$)/g;
+        let match;
+        while ((match = sentenceRe.exec(slice)) !== null) {
+            if (match.index + 1 >= sentenceMin) {
+                splitIdx = match.index + 1;
+            }
+        }
+
+        // 2. Clause punctuation followed by space
+        if (splitIdx === -1) {
+            const clauseMin = Math.floor(maxLen * 0.4);
+            const clauseRe = /[,;:\-–—](?=\s)/g;
+            while ((match = clauseRe.exec(slice)) !== null) {
+                if (match.index + 1 >= clauseMin) {
+                    splitIdx = match.index + 1;
+                }
+            }
+        }
+
+        // 3. Last space
+        if (splitIdx === -1) {
+            const lastSpace = slice.lastIndexOf(' ');
+            if (lastSpace > Math.floor(maxLen * 0.4)) {
+                splitIdx = lastSpace;
+            }
+        }
+
+        // 4. Hard fallback
+        if (splitIdx <= 0) {
             splitIdx = maxLen;
         }
-        chunks.push(remaining.slice(0, splitIdx).trim());
+
+        const piece = remaining.slice(0, splitIdx).trim();
+        if (piece) chunks.push(piece);
         remaining = remaining.slice(splitIdx).trim();
     }
     if (remaining) chunks.push(remaining);
     return chunks;
+}
+
+function isAbortError(err, signal = null) {
+    return Boolean(
+        signal?.aborted ||
+        err?.code === 'ERR_CANCELED' ||
+        err?.name === 'AbortError' ||
+        err?.name === 'CanceledError'
+    );
+}
+
+function createAbortError(message = 'TTS synthesis aborted') {
+    const err = new Error(message);
+    err.name = 'AbortError';
+    err.code = 'ERR_CANCELED';
+    return err;
+}
+
+function sleepAbortable(ms, signal = null) {
+    if (signal?.aborted) {
+        return Promise.reject(createAbortError());
+    }
+    return new Promise((resolve, reject) => {
+        const onAbort = () => {
+            clearTimeout(timer);
+            reject(createAbortError());
+        };
+        const timer = setTimeout(() => {
+            if (signal) signal.removeEventListener('abort', onAbort);
+            resolve();
+        }, ms);
+        if (signal) {
+            signal.addEventListener('abort', onAbort, { once: true });
+        }
+    });
+}
+
+async function mapWithConcurrency(items, concurrency, worker) {
+    if (!Array.isArray(items) || items.length === 0) return [];
+    const limit = Math.max(1, Math.min(concurrency, items.length));
+    const results = new Array(items.length);
+    let nextIdx = 0;
+    let firstError = null;
+
+    const runners = Array.from({ length: limit }, async () => {
+        while (firstError === null) {
+            const idx = nextIdx++;
+            if (idx >= items.length) break;
+            try {
+                results[idx] = await worker(items[idx], idx);
+            } catch (err) {
+                if (firstError === null) {
+                    firstError = err;
+                }
+                break;
+            }
+        }
+    });
+
+    await Promise.all(runners);
+    if (firstError !== null) {
+        throw firstError;
+    }
+    return results;
+}
+
+async function fetchGoogleTtsChunkBuffer(chunk, tl, signal = null) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+        if (signal?.aborted) {
+            throw createAbortError();
+        }
+        try {
+            const res = await googleTtsHttp.get('https://translate.google.com/translate_tts', {
+                params: {
+                    ie: 'UTF-8',
+                    q: chunk,
+                    tl,
+                    client: 'tw-ob',
+                },
+                responseType: 'arraybuffer',
+                signal: signal || undefined,
+            });
+            const contentType = String(res.headers?.['content-type'] || '').toLowerCase();
+            const buf = Buffer.from(res.data);
+            const headText = buf.subarray(0, 64).toString('utf8').trimStart();
+            if (contentType.includes('text/html') || headText.startsWith('<')) {
+                const htmlErr = new Error('Google TTS returned HTML instead of audio (possible rate limit)');
+                htmlErr.isGoogleHtmlError = true;
+                throw htmlErr;
+            }
+            if (buf.length === 0) {
+                throw new Error('Google TTS returned empty audio');
+            }
+            return buf;
+        } catch (err) {
+            if (isAbortError(err, signal)) {
+                throw err;
+            }
+            const status = err?.response?.status;
+            const is4xx = typeof status === 'number' && status >= 400 && status < 500;
+            const shouldRetry = attempt === 0 && !err?.isGoogleHtmlError && !is4xx;
+            if (!shouldRetry) {
+                throw err;
+            }
+            await sleepAbortable(150, signal);
+        }
+    }
 }
 
 function runFfmpegAtempo(rawPath, outPath, speed) {
@@ -618,102 +762,18 @@ async function getOrCreateEdgeClient(voiceName) {
     return tts;
 }
 
-/**
- * Zero-disk in-memory TTS synthesis via keep-alive Google Translate TTS.
- */
-async function synthesizeGoogleTtsBuffer({ text, lang = 'vi', voice = null, speed = 1.0 }) {
-    const cleanText = String(text || '').trim();
-    const clampedSpeed = clampSpeed(speed);
-    const chunks = splitTextIntoChunks(cleanText, 180);
-    if (chunks.length === 0) {
-        throw new Error('Empty TTS text');
-    }
-
-    const tl = getGoogleAccentForVoice(voice, lang);
-    const cacheKey = `fast|${tl}|${cleanText}`;
-    const cached = getCachedTtsBuffer(cacheKey);
-    if (cached) {
-        return {
-            buffer: cached,
-            engine: 'fast',
-            speed: clampedSpeed,
-            needsAtempo: Math.abs(clampedSpeed - 1.0) > 0.01,
-            cached: true,
-        };
-    }
-
-    const buffers = await Promise.all(
-        chunks.map(async (chunk) => {
-            const res = await googleTtsHttp.get('https://translate.google.com/translate_tts', {
-                params: {
-                    ie: 'UTF-8',
-                    q: chunk,
-                    tl,
-                    client: 'tw-ob',
-                },
-                responseType: 'arraybuffer',
-            });
-            const contentType = String(res.headers?.['content-type'] || '').toLowerCase();
-            const buf = Buffer.from(res.data);
-            const headText = buf.subarray(0, 64).toString('utf8').trimStart();
-            if (contentType.includes('text/html') || headText.startsWith('<')) {
-                throw new Error('Google TTS returned HTML instead of audio (possible rate limit)');
-            }
-            return buf;
-        })
-    );
-
-    const nonEmpty = buffers.filter(b => b && b.length > 0);
-    if (nonEmpty.length === 0) {
-        throw new Error('Google TTS returned empty audio');
-    }
-
-    const combined = Buffer.concat(nonEmpty);
-    setCachedTtsBuffer(cacheKey, combined);
-
-    return {
-        buffer: combined,
-        engine: 'fast',
-        speed: clampedSpeed,
-        needsAtempo: Math.abs(clampedSpeed - 1.0) > 0.01,
-        cached: false,
-    };
-}
-
-/**
- * In-memory Edge Neural TTS with socket reuse, single 3.5s timeout, and per-locale circuit breaker.
- */
-async function synthesizeEdgeTtsBuffer({ text, voice, lang = 'vi', speed = 1.0 }) {
-    const cleanText = String(text || '').trim();
-    if (!cleanText) {
-        throw new Error('Cannot synthesize empty text');
-    }
-
-    const clampedSpeed = clampSpeed(speed);
-    const localeKey = lang === 'en' ? 'en' : 'vi';
-    const chosenVoice = voice && !String(voice).startsWith('google-')
-        ? voice
-        : (lang === 'en' ? EN_VOICES.aria.name : VI_VOICES.hoaimy.name);
-
-    const cacheKey = `edge|${chosenVoice}|${clampedSpeed}|${cleanText}`;
-    const cached = getCachedTtsBuffer(cacheKey);
-    if (cached) {
-        return {
-            buffer: cached,
-            engine: 'edge',
-            speed: clampedSpeed,
-            needsAtempo: false,
-            cached: true,
-        };
-    }
-
-    if (Date.now() < (edgeCircuitUntil.get(localeKey) || 0)) {
-        return synthesizeGoogleTtsBuffer({ text: cleanText, lang, voice, speed: clampedSpeed });
+async function synthesizeEdgeChunkBuffer({ text, chosenVoice, clampedSpeed, signal = null }) {
+    if (signal?.aborted) {
+        throw createAbortError();
     }
 
     try {
         const tts = await getOrCreateEdgeClient(chosenVoice);
-        const { audioStream } = tts.toStream(escapeXml(cleanText), {
+        if (signal?.aborted) {
+            throw createAbortError();
+        }
+
+        const { audioStream } = tts.toStream(escapeXml(text), {
             rate: speedToEdgeRate(clampedSpeed),
         });
 
@@ -727,6 +787,9 @@ async function synthesizeEdgeTtsBuffer({ text, voice, lang = 'vi', speed = 1.0 }
                 audioStream.off('end', onEnd);
                 audioStream.off('error', onError);
                 audioStream.off('close', onClose);
+                if (signal) {
+                    signal.removeEventListener('abort', onAbort);
+                }
             };
 
             const done = (err, result) => {
@@ -741,6 +804,10 @@ async function synthesizeEdgeTtsBuffer({ text, voice, lang = 'vi', speed = 1.0 }
                 } else {
                     resolve(result);
                 }
+            };
+
+            const onAbort = () => {
+                done(createAbortError());
             };
 
             const onData = (chunk) => {
@@ -773,8 +840,15 @@ async function synthesizeEdgeTtsBuffer({ text, voice, lang = 'vi', speed = 1.0 }
             };
 
             const timer = setTimeout(() => {
-                done(new Error('Edge TTS synthesis timed out after 3.5s'));
+                done(new Error(`Edge TTS synthesis timed out after ${(EDGE_SYNTH_TIMEOUT_MS / 1000).toFixed(1)}s`));
             }, EDGE_SYNTH_TIMEOUT_MS);
+
+            if (signal) {
+                if (signal.aborted) {
+                    return onAbort();
+                }
+                signal.addEventListener('abort', onAbort, { once: true });
+            }
 
             audioStream.on('data', onData);
             audioStream.once('end', onEnd);
@@ -782,45 +856,316 @@ async function synthesizeEdgeTtsBuffer({ text, voice, lang = 'vi', speed = 1.0 }
             audioStream.once('close', onClose);
         });
 
-        setCachedTtsBuffer(cacheKey, buffer);
         touchEdgeClient(chosenVoice);
+        return buffer;
+    } catch (err) {
+        if (!isAbortError(err, signal)) {
+            evictEdgeClient(chosenVoice);
+        }
+        throw err;
+    }
+}
+
+function writeWithBackpressure(pass, buf, signal) {
+    if (signal?.aborted || pass.destroyed) {
+        return Promise.resolve(false);
+    }
+    if (pass.write(buf)) {
+        return Promise.resolve(true);
+    }
+    return new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+            if (done) return;
+            done = true;
+            pass.off('drain', finish);
+            pass.off('close', finish);
+            pass.off('error', finish);
+            if (signal) {
+                signal.removeEventListener('abort', finish);
+            }
+            resolve(!signal?.aborted && !pass.destroyed);
+        };
+        pass.once('drain', finish);
+        pass.once('close', finish);
+        pass.once('error', finish);
+        if (signal) {
+            signal.addEventListener('abort', finish, { once: true });
+        }
+    });
+}
+
+async function createChunkedTtsStream({
+    chunks,
+    fetchChunk,
+    prefetchAhead = STREAM_PREFETCH_AHEAD,
+    cacheKey = null,
+    signal = null,
+}) {
+    if (signal?.aborted) {
+        throw createAbortError();
+    }
+
+    const ac = new AbortController();
+    const onCallerAbort = () => ac.abort();
+    if (signal) {
+        signal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+
+    const pass = new PassThrough({ highWaterMark: 32 * 1024 });
+    const onPassClose = () => ac.abort();
+    pass.once('close', onPassClose);
+    pass.once('error', onPassClose);
+
+    const inflight = new Map();
+    const ensurePrefetched = (startIdx) => {
+        if (ac.signal.aborted || pass.destroyed) return;
+        const endIdx = Math.min(chunks.length - 1, startIdx + prefetchAhead);
+        for (let idx = startIdx; idx <= endIdx; idx++) {
+            if (!inflight.has(idx) && !ac.signal.aborted) {
+                const p = Promise.resolve().then(() => fetchChunk(chunks[idx], ac.signal, idx));
+                p.catch(() => {});
+                inflight.set(idx, p);
+            }
+        }
+    };
+
+    ensurePrefetched(0);
+
+    let firstBuf;
+    try {
+        firstBuf = await inflight.get(0);
+        inflight.delete(0);
+    } catch (err) {
+        ac.abort();
+        if (signal) signal.removeEventListener('abort', onCallerAbort);
+        pass.off('close', onPassClose);
+        pass.off('error', onPassClose);
+        if (!pass.destroyed) {
+            try { pass.destroy(); } catch {}
+        }
+        inflight.clear();
+        throw err;
+    }
+
+    const captured = [];
+    let capturedBytes = 0;
+    let cacheable = Boolean(cacheKey);
+    const recordCacheChunk = (buf) => {
+        if (!cacheable || !buf || buf.length === 0) return;
+        if (capturedBytes + buf.length <= TTS_CACHE_MAX_ITEM_BYTES) {
+            captured.push(buf);
+            capturedBytes += buf.length;
+        } else {
+            cacheable = false;
+            captured.length = 0;
+        }
+    };
+
+    if (pass.destroyed || ac.signal.aborted) {
+        ac.abort();
+        if (signal) signal.removeEventListener('abort', onCallerAbort);
+        pass.off('close', onPassClose);
+        pass.off('error', onPassClose);
+        inflight.clear();
+        captured.length = 0;
+        return { stream: pass, cancel: () => ac.abort() };
+    }
+
+    recordCacheChunk(firstBuf);
+    pass.write(firstBuf);
+
+    (async () => {
+        try {
+            for (let i = 1; i < chunks.length; i++) {
+                if (ac.signal.aborted || pass.destroyed) break;
+                ensurePrefetched(i);
+                const buf = await inflight.get(i);
+                inflight.delete(i);
+                if (ac.signal.aborted || pass.destroyed) break;
+                if (buf && buf.length > 0) {
+                    recordCacheChunk(buf);
+                    const ok = await writeWithBackpressure(pass, buf, ac.signal);
+                    if (!ok) break;
+                }
+            }
+            if (!ac.signal.aborted && !pass.destroyed) {
+                if (cacheable && capturedBytes > 0) {
+                    setCachedTtsBuffer(cacheKey, Buffer.concat(captured));
+                }
+                pass.end();
+            }
+        } catch (err) {
+            if (!isAbortError(err, ac.signal) && !pass.destroyed) {
+                pass.destroy(err);
+            }
+        } finally {
+            ac.abort();
+            if (signal) signal.removeEventListener('abort', onCallerAbort);
+            pass.off('close', onPassClose);
+            pass.off('error', onPassClose);
+            inflight.clear();
+            captured.length = 0;
+        }
+    })();
+
+    return { stream: pass, cancel: () => ac.abort() };
+}
+
+/**
+ * Zero-disk in-memory TTS synthesis via keep-alive Google Translate TTS.
+ */
+async function synthesizeGoogleTtsBuffer({ text, lang = 'vi', voice = null, speed = 1.0, signal = null }) {
+    if (signal?.aborted) {
+        throw createAbortError();
+    }
+    const cleanText = String(text || '').trim();
+    const clampedSpeed = clampSpeed(speed);
+    const chunks = splitTextIntoChunks(cleanText, GOOGLE_CHUNK_MAX_CHARS);
+    if (chunks.length === 0) {
+        throw new Error('Empty TTS text');
+    }
+
+    const tl = getGoogleAccentForVoice(voice, lang);
+    const cacheKey = `fast|${tl}|${cleanText}`;
+    const cached = getCachedTtsBuffer(cacheKey);
+    if (cached) {
         return {
-            buffer,
+            buffer: cached,
+            engine: 'fast',
+            speed: clampedSpeed,
+            needsAtempo: Math.abs(clampedSpeed - 1.0) > 0.01,
+            cached: true,
+        };
+    }
+
+    const buffers = await mapWithConcurrency(
+        chunks,
+        GOOGLE_MAX_CONCURRENCY,
+        (chunk) => fetchGoogleTtsChunkBuffer(chunk, tl, signal)
+    );
+
+    const nonEmpty = buffers.filter(b => b && b.length > 0);
+    if (nonEmpty.length === 0) {
+        throw new Error('Google TTS returned empty audio');
+    }
+
+    const combined = Buffer.concat(nonEmpty);
+    setCachedTtsBuffer(cacheKey, combined);
+
+    return {
+        buffer: combined,
+        engine: 'fast',
+        speed: clampedSpeed,
+        needsAtempo: Math.abs(clampedSpeed - 1.0) > 0.01,
+        cached: false,
+    };
+}
+
+/**
+ * In-memory Edge Neural TTS with socket reuse, chunked synthesis, and per-locale circuit breaker.
+ */
+async function synthesizeEdgeTtsBuffer({ text, voice, lang = 'vi', speed = 1.0, signal = null }) {
+    if (signal?.aborted) {
+        throw createAbortError();
+    }
+    const cleanText = String(text || '').trim();
+    if (!cleanText) {
+        throw new Error('Cannot synthesize empty text');
+    }
+
+    const clampedSpeed = clampSpeed(speed);
+    const localeKey = lang === 'en' ? 'en' : 'vi';
+    const chosenVoice = voice && !String(voice).startsWith('google-')
+        ? voice
+        : (lang === 'en' ? EN_VOICES.aria.name : VI_VOICES.hoaimy.name);
+
+    const cacheKey = `edge|${chosenVoice}|${clampedSpeed}|${cleanText}`;
+    const cached = getCachedTtsBuffer(cacheKey);
+    if (cached) {
+        return {
+            buffer: cached,
+            engine: 'edge',
+            speed: clampedSpeed,
+            needsAtempo: false,
+            cached: true,
+        };
+    }
+
+    if (Date.now() < (edgeCircuitUntil.get(localeKey) || 0)) {
+        return synthesizeGoogleTtsBuffer({ text: cleanText, lang, voice, speed: clampedSpeed, signal });
+    }
+
+    const chunks = splitTextIntoChunks(cleanText, EDGE_CHUNK_MAX_CHARS);
+    if (chunks.length === 0) {
+        throw new Error('Cannot synthesize empty text');
+    }
+
+    try {
+        const buffers = [];
+        for (const chunk of chunks) {
+            if (signal?.aborted) {
+                throw createAbortError();
+            }
+            const buf = await synthesizeEdgeChunkBuffer({
+                text: chunk,
+                chosenVoice,
+                clampedSpeed,
+                signal,
+            });
+            if (buf && buf.length > 0) {
+                buffers.push(buf);
+            }
+        }
+
+        if (buffers.length === 0) {
+            throw new Error('Edge TTS produced empty audio stream');
+        }
+
+        const combined = Buffer.concat(buffers);
+        setCachedTtsBuffer(cacheKey, combined);
+        return {
+            buffer: combined,
             engine: 'edge',
             speed: clampedSpeed,
             needsAtempo: false,
             cached: false,
         };
     } catch (err) {
-        evictEdgeClient(chosenVoice);
+        if (isAbortError(err, signal)) {
+            throw err;
+        }
         edgeCircuitUntil.set(localeKey, Date.now() + EDGE_CIRCUIT_TTL_MS);
         console.warn(`⚠️ Edge TTS (${localeKey}) failed (${err?.message || err}); circuit open 120s, using Google Instant.`);
-        return synthesizeGoogleTtsBuffer({ text: cleanText, lang, voice, speed: clampedSpeed });
+        return synthesizeGoogleTtsBuffer({ text: cleanText, lang, voice, speed: clampedSpeed, signal });
     }
 }
 
 /**
  * Unified zero-disk TTS buffer synthesizer.
  */
-async function synthesizeTtsBuffer({ text, voice, lang = 'vi', speed = 1.0, engine = 'fast' }) {
+async function synthesizeTtsBuffer({ text, voice, lang = 'vi', speed = 1.0, engine = 'fast', signal = null }) {
     const cleanText = String(text || '').trim();
     if (!cleanText) {
         throw new Error('Cannot synthesize empty text');
     }
 
     if (engine !== 'edge' || String(voice || '').startsWith('google-')) {
-        return synthesizeGoogleTtsBuffer({ text: cleanText, lang, voice, speed });
+        return synthesizeGoogleTtsBuffer({ text: cleanText, lang, voice, speed, signal });
     }
 
-    return synthesizeEdgeTtsBuffer({ text: cleanText, voice, lang, speed });
+    return synthesizeEdgeTtsBuffer({ text: cleanText, voice, lang, speed, signal });
 }
 
 /**
  * Low-latency TTS playback synthesizer: serves RAM LRU hits immediately, streams
  * single-chunk Google Instant TTS directly over HTTP while populating the cache,
- * and falls back to buffered synthesis for multi-chunk Google or Edge Neural TTS.
+ * and streams multi-chunk Google Instant / Edge Neural TTS with bounded prefetch & backpressure.
  */
-async function synthesizeTtsPlayback({ text, voice, lang = 'vi', speed = 1.0, engine = 'fast' }) {
+async function synthesizeTtsPlayback({ text, voice, lang = 'vi', speed = 1.0, engine = 'fast', signal = null }) {
+    if (signal?.aborted) {
+        throw createAbortError();
+    }
     const cleanText = String(text || '').trim();
     if (!cleanText) {
         throw new Error('Cannot synthesize empty text');
@@ -844,7 +1189,7 @@ async function synthesizeTtsPlayback({ text, voice, lang = 'vi', speed = 1.0, en
             };
         }
 
-        const chunks = splitTextIntoChunks(cleanText, 180);
+        const chunks = splitTextIntoChunks(cleanText, GOOGLE_CHUNK_MAX_CHARS);
         if (chunks.length === 1) {
             const res = await googleTtsHttp.get('https://translate.google.com/translate_tts', {
                 params: {
@@ -854,6 +1199,7 @@ async function synthesizeTtsPlayback({ text, voice, lang = 'vi', speed = 1.0, en
                     client: 'tw-ob',
                 },
                 responseType: 'stream',
+                signal: signal || undefined,
             });
 
             const contentType = String(res.headers?.['content-type'] || '').toLowerCase();
@@ -868,11 +1214,28 @@ async function synthesizeTtsPlayback({ text, voice, lang = 'vi', speed = 1.0, en
             let capturedBytes = 0;
             let cacheable = true;
 
+            const onAbort = () => {
+                try { if (!res.data.destroyed) res.data.destroy(); } catch {}
+                try { if (!pass.destroyed) pass.destroy(); } catch {}
+            };
+            const cleanupAbort = () => {
+                if (signal) signal.removeEventListener('abort', onAbort);
+            };
+
+            if (signal) {
+                if (signal.aborted) {
+                    onAbort();
+                    throw createAbortError();
+                }
+                signal.addEventListener('abort', onAbort, { once: true });
+            }
+
             res.data.on('data', (chunk) => {
                 const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
                 if (firstChunk) {
                     firstChunk = false;
                     if (buf.subarray(0, 64).toString('utf8').trimStart().startsWith('<')) {
+                        cleanupAbort();
                         try { res.data.destroy(); } catch {}
                         pass.destroy(new Error('Google TTS returned HTML instead of audio (possible rate limit)'));
                         return;
@@ -884,12 +1247,14 @@ async function synthesizeTtsPlayback({ text, voice, lang = 'vi', speed = 1.0, en
                         captured.push(buf);
                     } else {
                         cacheable = false;
+                        captured.length = 0;
                     }
                 }
                 pass.write(buf);
             });
 
             res.data.on('end', () => {
+                cleanupAbort();
                 if (cacheable && capturedBytes > 0) {
                     setCachedTtsBuffer(cacheKey, Buffer.concat(captured));
                 }
@@ -897,10 +1262,14 @@ async function synthesizeTtsPlayback({ text, voice, lang = 'vi', speed = 1.0, en
             });
 
             res.data.on('error', (err) => {
-                pass.destroy(err);
+                cleanupAbort();
+                if (!pass.destroyed) {
+                    pass.destroy(err);
+                }
             });
 
             pass.on('close', () => {
+                cleanupAbort();
                 if (!res.data.destroyed) {
                     try { res.data.destroy(); } catch {}
                 }
@@ -916,7 +1285,49 @@ async function synthesizeTtsPlayback({ text, voice, lang = 'vi', speed = 1.0, en
             };
         }
 
-        const res = await synthesizeGoogleTtsBuffer({ text: cleanText, lang, voice, speed: clampedSpeed });
+        const { stream } = await createChunkedTtsStream({
+            chunks,
+            fetchChunk: (chunk, sig) => fetchGoogleTtsChunkBuffer(chunk, tl, sig),
+            prefetchAhead: STREAM_PREFETCH_AHEAD,
+            cacheKey,
+            signal,
+        });
+        return {
+            stream,
+            format: 'mp3',
+            engine: 'fast',
+            speed: clampedSpeed,
+            needsAtempo,
+            cached: false,
+        };
+    }
+
+    // Edge Neural path
+    const localeKey = lang === 'en' ? 'en' : 'vi';
+    const chosenVoice = voice && !String(voice).startsWith('google-')
+        ? voice
+        : (lang === 'en' ? EN_VOICES.aria.name : VI_VOICES.hoaimy.name);
+
+    const cacheKey = `edge|${chosenVoice}|${clampedSpeed}|${cleanText}`;
+    const cached = getCachedTtsBuffer(cacheKey);
+    if (cached) {
+        return {
+            buffer: cached,
+            format: 'mp3',
+            engine: 'edge',
+            speed: clampedSpeed,
+            needsAtempo: false,
+            cached: true,
+        };
+    }
+
+    if (Date.now() < (edgeCircuitUntil.get(localeKey) || 0)) {
+        return synthesizeTtsPlayback({ text: cleanText, voice, lang, speed: clampedSpeed, engine: 'fast', signal });
+    }
+
+    const chunks = splitTextIntoChunks(cleanText, EDGE_CHUNK_MAX_CHARS);
+    if (chunks.length === 1) {
+        const res = await synthesizeEdgeTtsBuffer({ text: cleanText, voice, lang, speed: clampedSpeed, signal });
         return {
             buffer: res.buffer,
             format: 'mp3',
@@ -927,15 +1338,69 @@ async function synthesizeTtsPlayback({ text, voice, lang = 'vi', speed = 1.0, en
         };
     }
 
-    const res = await synthesizeEdgeTtsBuffer({ text: cleanText, voice, lang, speed: clampedSpeed });
-    return {
-        buffer: res.buffer,
-        format: 'mp3',
-        engine: res.engine,
-        speed: res.speed,
-        needsAtempo: res.needsAtempo,
-        cached: Boolean(res.cached),
+    const tl = getGoogleAccentForVoice(voice, lang);
+    const fetchGoogleFallbackForChunk = async (chunkText, sig) => {
+        const subChunks = splitTextIntoChunks(chunkText, GOOGLE_CHUNK_MAX_CHARS);
+        const subBuffers = [];
+        for (const sub of subChunks) {
+            if (sig?.aborted) throw createAbortError();
+            const b = await fetchGoogleTtsChunkBuffer(sub, tl, sig);
+            if (b && b.length > 0) subBuffers.push(b);
+        }
+        if (subBuffers.length === 0) {
+            throw new Error('Google TTS fallback returned empty audio');
+        }
+        return Buffer.concat(subBuffers);
     };
+
+    try {
+        const { stream } = await createChunkedTtsStream({
+            chunks,
+            prefetchAhead: 1,
+            cacheKey,
+            signal,
+            fetchChunk: async (chunkText, sig, idx) => {
+                if (sig?.aborted) throw createAbortError();
+                if (idx >= 1 && Date.now() < (edgeCircuitUntil.get(localeKey) || 0)) {
+                    return fetchGoogleFallbackForChunk(chunkText, sig);
+                }
+                try {
+                    return await synthesizeEdgeChunkBuffer({
+                        text: chunkText,
+                        chosenVoice,
+                        clampedSpeed,
+                        signal: sig,
+                    });
+                } catch (err) {
+                    if (isAbortError(err, sig)) {
+                        throw err;
+                    }
+                    if (idx === 0) {
+                        throw err;
+                    }
+                    edgeCircuitUntil.set(localeKey, Date.now() + EDGE_CIRCUIT_TTL_MS);
+                    console.warn(`⚠️ Edge TTS (${localeKey}) failed mid-stream (${err?.message || err}); circuit open 120s, falling back to Google Instant for remaining chunks.`);
+                    return fetchGoogleFallbackForChunk(chunkText, sig);
+                }
+            },
+        });
+
+        return {
+            stream,
+            format: 'mp3',
+            engine: 'edge',
+            speed: clampedSpeed,
+            needsAtempo: false,
+            cached: false,
+        };
+    } catch (err) {
+        if (isAbortError(err, signal)) {
+            throw err;
+        }
+        edgeCircuitUntil.set(localeKey, Date.now() + EDGE_CIRCUIT_TTL_MS);
+        console.warn(`⚠️ Edge TTS (${localeKey}) failed (${err?.message || err}); circuit open 120s, using Google Instant.`);
+        return synthesizeTtsPlayback({ text: cleanText, voice, lang, speed: clampedSpeed, engine: 'fast', signal });
+    }
 }
 
 /**
@@ -1117,6 +1582,7 @@ module.exports = {
     addAutoTtsChannel,
     removeAutoTtsChannel,
     clearAutoTtsChannels,
+    splitTextIntoChunks,
     synthesizeGoogleTtsBuffer,
     synthesizeEdgeTtsBuffer,
     synthesizeTtsBuffer,
